@@ -575,7 +575,20 @@ pub(crate) fn pin_queued(text: &str) -> Result<PinOutcome> {
 /// A pin from the page: the same checks the `pin` command makes, so `continue <folder>` and
 /// `--repo` behave the same whether a person typed them or clicked.
 pub(crate) fn pin_from_page(text: &str, repo: Option<&str>) -> Result<PinOutcome> {
-    let repo = repo.map(|r| util::expand(r.trim()));
+    let repo = match repo.map(str::trim).filter(|r| !r.is_empty()) {
+        None => None,
+        Some(folder) => {
+            let dir = util::expand(folder);
+            // The page has no shell to have been run from: a relative folder would resolve
+            // against whatever folder `serve` was started in.
+            if !dir.is_absolute() {
+                bail!(
+                    "{folder} is not an absolute folder, and the page has no working folder to read it from"
+                );
+            }
+            Some(dir)
+        }
+    };
     pin_queued(&tag_repo(repo, pin_text(vec![text.to_string()])?)?)
 }
 

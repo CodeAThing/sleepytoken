@@ -16,6 +16,7 @@ use serde_json::json;
 
 use crate::config::Config;
 use crate::events;
+use crate::ideas::Candidate;
 use crate::ui;
 use crate::util;
 
@@ -36,8 +37,9 @@ const MAX_IDEAS: usize = 200;
 pub(crate) struct Page {
     cfg: Config,
     port: u16,
-    /// The ranked ideas as JSON, and when they were mined: reading every source takes seconds.
-    ideas: Mutex<Option<(Instant, String)>>,
+    /// The ranked ideas and when they were mined: reading every source takes seconds. Kept
+    /// whole, so a request that asks for fewer is answered without mining again.
+    ideas: Mutex<Option<(Instant, Vec<Candidate>)>>,
 }
 
 pub(crate) struct Request {
@@ -125,7 +127,7 @@ pub fn run(cfg: Config, port: u16, open: bool) -> Result<()> {
     }
     listener.set_nonblocking(true)?;
     let _ = ctrlc::set_handler(crate::runner::request_stop);
-    let live = AtomicUsize::new(0);
+    let live = Arc::new(AtomicUsize::new(0));
     while !crate::runner::stopped() {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -136,12 +138,12 @@ pub fn run(cfg: Config, port: u16, open: bool) -> Result<()> {
                 }
                 live.fetch_add(1, Ordering::Relaxed);
                 let page = Arc::clone(&page);
-                let live = &live;
-                std::thread::scope(|scope| {
-                    scope.spawn(move || {
-                        let _ = serve_connection(stream, &page, false);
-                        live.fetch_sub(1, Ordering::Relaxed);
-                    });
+                let live = Arc::clone(&live);
+                // A thread per connection, joined by nobody: a client that sends nothing for
+                // its read timeout must not hold up the page's own polls.
+                std::thread::spawn(move || {
+                    let _ = serve_connection(stream, &page, false);
+                    live.fetch_sub(1, Ordering::Relaxed);
                 });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -390,32 +392,31 @@ fn ideas(page: &Page, query: &str) -> Response {
         guard
             .as_ref()
             .filter(|(at, _)| at.elapsed() < IDEAS_TTL)
-            .map(|(_, body)| body.clone())
+            .map(|(_, ranked)| ranked.clone())
     };
-    if let Some(body) = cached {
-        return Response {
-            status: 200,
-            content_type: "application/json; charset=utf-8",
-            allow: None,
-            body,
-        };
+    let ranked = match cached {
+        Some(ranked) => ranked,
+        None => match crate::mine_ranked(&page.cfg, MAX_IDEAS) {
+            Ok((ranked, _)) => {
+                let mut guard = page.ideas.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((Instant::now(), ranked.clone()));
+                ranked
+            }
+            Err(err) => return Response::error(500, &format!("reading the sources: {err:#}")),
+        },
+    };
+    match ideas_json(&ranked, limit) {
+        Ok(body) => Response::text(200, "application/json; charset=utf-8", body),
+        Err(err) => Response::error(500, &err),
     }
-    let ranked = match crate::mine_ranked(&page.cfg, limit) {
-        Ok((ranked, _)) => ranked,
-        Err(err) => return Response::error(500, &format!("reading the sources: {err:#}")),
-    };
-    let body = match serde_json::to_string_pretty(&ranked) {
-        Ok(body) => format!("{body}\n"),
-        Err(err) => return Response::error(500, &format!("writing the ideas: {err}")),
-    };
-    let mut guard = page.ideas.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some((Instant::now(), body.clone()));
-    Response {
-        status: 200,
-        content_type: "application/json; charset=utf-8",
-        allow: None,
-        body,
-    }
+}
+
+/// The ideas a request asked for, out of the whole ranked list the cache keeps.
+fn ideas_json(ranked: &[Candidate], limit: usize) -> std::result::Result<String, String> {
+    let cut = &ranked[..limit.min(ranked.len())];
+    serde_json::to_string_pretty(cut)
+        .map(|body| format!("{body}\n"))
+        .map_err(|err| format!("writing the ideas: {err}"))
 }
 
 /// Tonight's run: the night folder, whether it is still going, and its events from `after` on.
@@ -423,7 +424,9 @@ fn night(page: &Page, query: &str) -> Response {
     let after: usize = query_value(query, "after")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let asked = query_value(query, "night").map(std::path::PathBuf::from);
+    let Ok(asked) = night_query(query) else {
+        return Response::error(400, "night takes a night folder name, like 2026-12-08");
+    };
     let Ok(dir) = crate::latest_night(&page.cfg, asked) else {
         return Response::json(
             200,
@@ -467,7 +470,9 @@ fn night(page: &Page, query: &str) -> Response {
 }
 
 fn report(page: &Page, query: &str) -> Response {
-    let asked = query_value(query, "night").map(std::path::PathBuf::from);
+    let Ok(asked) = night_query(query) else {
+        return Response::error(400, "night takes a night folder name, like 2026-12-08");
+    };
     let Ok(dir) = crate::latest_night(&page.cfg, asked) else {
         return Response::error(404, "no night has run yet");
     };
@@ -510,6 +515,22 @@ fn pin(page: &Page, req: &Request) -> Response {
     }
 }
 
+/// The night a request names: a bare folder name under `out`, never a path, so the page cannot
+/// be asked for a `REPORT.md` anywhere on the machine.
+fn night_query(query: &str) -> std::result::Result<Option<std::path::PathBuf>, ()> {
+    match query_value(query, "night") {
+        None => Ok(None),
+        Some(name) => {
+            let path = std::path::PathBuf::from(name);
+            if crate::is_bare_night_name(&path) {
+                Ok(Some(path))
+            } else {
+                Err(())
+            }
+        }
+    }
+}
+
 /// The value of `name` in a query string, percent-decoded just enough for a folder name.
 fn query_value(query: &str, name: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
@@ -527,16 +548,23 @@ fn percent_decode(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                Ok(byte) => {
-                    out.push(byte);
-                    i += 3;
+            // Read as bytes: a `%` followed by a multi-byte character is not an escape, and
+            // slicing the `str` there would split a character and panic.
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                {
+                    Some(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    None => {
+                        out.push(b'%');
+                        i += 1;
+                    }
                 }
-                Err(_) => {
-                    out.push(b'%');
-                    i += 1;
-                }
-            },
+            }
             b'+' => {
                 out.push(b' ');
                 i += 1;
@@ -619,6 +647,7 @@ a { color: var(--moon); }
 <script>
 const esc = (s) => String(s ?? '');
 let cursor = 0;
+let shownNight = null;
 let pinned = new Set();
 const toast = (msg) => {
   const el = document.getElementById('toast');
@@ -667,6 +696,12 @@ async function loadNight() {
   state.textContent = data.running ? 'night running' : 'last night';
   state.className = data.running ? 'chip on' : 'chip';
   document.getElementById('night').textContent = data.name || data.night;
+  // A new night starts again at zero, and a night with fewer events so far is a new one too:
+  // keeping the old cursor would show nothing until it caught up.
+  if (data.night !== shownNight || (data.next || 0) < cursor) {
+    shownNight = data.night;
+    cursor = 0;
+  }
   const box = document.getElementById('events');
   if (cursor === 0) box.textContent = '';
   const events = data.events || [];
@@ -857,6 +892,51 @@ mod tests {
         assert_eq!(route(&page, &req).status, 400);
         req.body = br#"{"nothing":true}"#.to_vec();
         assert_eq!(route(&page, &req).status, 400);
+    }
+
+    #[test]
+    fn a_percent_before_a_multi_byte_character_is_not_an_escape() {
+        // Slicing the `str` here used to split the character and panic the server.
+        assert_eq!(percent_decode("%é"), "%é");
+        assert_eq!(percent_decode("a%2Fb"), "a/b");
+        assert_eq!(percent_decode("x%zz"), "x%zz");
+        assert_eq!(percent_decode("sleepy+nights"), "sleepy nights");
+    }
+
+    #[test]
+    fn each_request_gets_the_number_of_ideas_it_asked_for() {
+        let ranked: Vec<Candidate> = (1..=3)
+            .map(|id| Candidate {
+                id,
+                text: format!("idea {id}"),
+                sources: vec!["notes".into()],
+                locations: Vec::new(),
+                repo: None,
+                ended_with: None,
+                mentions: 1,
+                last_seen: "2026-12-08".into(),
+                score: 0.0,
+                when: chrono::Local::now(),
+            })
+            .collect();
+        let one: serde_json::Value =
+            serde_json::from_str(&ideas_json(&ranked, 1).unwrap()).unwrap();
+        assert_eq!(one.as_array().unwrap().len(), 1);
+        let all: serde_json::Value =
+            serde_json::from_str(&ideas_json(&ranked, MAX_IDEAS).unwrap()).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_night_is_a_bare_folder_name_and_nothing_else() {
+        assert!(night_query("").unwrap().is_none());
+        assert_eq!(
+            night_query("night=2026-12-08").unwrap(),
+            Some(std::path::PathBuf::from("2026-12-08"))
+        );
+        for no in ["night=../etc", "night=%2Fetc", "night=a/b", "night=/tmp"] {
+            assert!(night_query(no).is_err(), "{no}");
+        }
     }
 
     #[test]

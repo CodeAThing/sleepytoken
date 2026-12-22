@@ -214,6 +214,26 @@ fn a_pin_from_the_page_is_the_pin_the_command_writes() {
 }
 
 #[test]
+fn a_slow_client_does_not_hold_up_the_page() {
+    let (_tmp, root, config) = setup();
+    let page = Page::start(&root, &config);
+    wait_until_answered(&page, "/api/status");
+
+    // A client that connects and sends nothing holds its connection open. Every request used to
+    // wait for it, because each one was joined before the next was accepted.
+    let idle = TcpStream::connect(("127.0.0.1", page.port)).unwrap();
+    let start = Instant::now();
+    let (status, body) = page.get("/api/status");
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "the page waited {:?} for a client that sent nothing",
+        start.elapsed()
+    );
+    drop(idle);
+}
+
+#[test]
 fn only_this_machine_reaches_the_page() {
     let (_tmp, root, config) = setup();
     let page = Page::start(&root, &config);
