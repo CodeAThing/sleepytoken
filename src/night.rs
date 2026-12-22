@@ -1274,14 +1274,14 @@ mod tests {
             "## Q1 (blocking): which zone?\n\nContext: it names one.\n\nAnswer:\n",
         )
         .unwrap();
-        assert_eq!(choose(&[task.clone()], "claude", &[]), None);
+        assert_eq!(choose(std::slice::from_ref(&task), "claude", &[]), None);
         // Answered, the same task is work again.
         std::fs::write(
             task.questions_path(),
             "## Q1 (blocking): which zone?\n\nAnswer: its own\n",
         )
         .unwrap();
-        assert_eq!(choose(&[task.clone()], "claude", &[]), Some(0));
+        assert_eq!(choose(std::slice::from_ref(&task), "claude", &[]), Some(0));
         // Not blocking, it never stopped the task.
         std::fs::write(
             task.questions_path(),
@@ -1290,8 +1290,6 @@ mod tests {
         .unwrap();
         assert_eq!(choose(&[task], "claude", &[]), Some(0));
     }
-
-    use super::*;
 
     #[test]
     fn the_mining_line_leaves_out_brackets_when_no_source_gave_anything() {
