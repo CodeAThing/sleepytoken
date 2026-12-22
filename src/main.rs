@@ -6,7 +6,9 @@ mod ideas;
 mod init;
 mod limits;
 mod night;
+mod post;
 mod prompts;
+mod questions;
 mod report;
 mod runner;
 mod schedule;
@@ -127,6 +129,39 @@ enum Cmd {
             help = "Make it a fix in this git repository, on a branch of its own"
         )]
         repo: Option<PathBuf>,
+    },
+    #[command(
+        about = "Show the questions this night's tasks left for you, and which ones wait on an answer"
+    )]
+    Questions {
+        #[arg(
+            help = "Task folder (like ~/sleepytoken/2026-12-08/fix-it); without it, every task of the latest night"
+        )]
+        task: Option<PathBuf>,
+        #[arg(long, help = "Print JSON")]
+        json: bool,
+    },
+    #[command(about = "Answer a question a task left in QUESTIONS.md, so the next night can go on")]
+    Answer {
+        #[arg(help = "Task folder (like ~/sleepytoken/2026-12-08/fix-it)")]
+        task: PathBuf,
+        #[arg(help = "The question id, like Q1")]
+        id: String,
+        #[arg(required = true, help = "Your decision, in a sentence")]
+        answer: Vec<String>,
+    },
+    #[command(about = "Show the comment a task drafted for its issue, and post it only with --yes")]
+    Post {
+        #[arg(help = "Task folder (like ~/sleepytoken/2026-12-08/fix-it)")]
+        task: PathBuf,
+        #[arg(
+            long,
+            value_name = "URL",
+            help = "The issue to comment on, when the task does not name one"
+        )]
+        issue: Option<String>,
+        #[arg(long, help = "Post it. Without this the comment is only shown")]
+        yes: bool,
     },
     #[command(about = "Print the morning report of the latest night (or of a given folder)")]
     Report {
@@ -375,6 +410,7 @@ fn real_main(cli: Cli) -> Result<()> {
                 first_pick: cfg.first_pick.unwrap_or(3),
                 picker: cfg.picker.clone(),
                 save_at: cfg.save_at_percent.unwrap_or(1.0),
+                handoff: cfg.handoff,
             };
             night::run(&cfg, opts)
         }
@@ -539,6 +575,163 @@ fn real_main(cli: Cli) -> Result<()> {
             ui::ok(&format!("pinned for tonight: {line}"));
             Ok(())
         }
+        Cmd::Questions { task, json } => {
+            let dirs = match task {
+                Some(folder) => vec![util::expand(&folder.to_string_lossy())],
+                None => night_task_dirs(&cfg)?,
+            };
+            if json {
+                let listed: Vec<serde_json::Value> = dirs
+                    .iter()
+                    .map(|dir| {
+                        let (list, error) = match questions_of(dir) {
+                            Ok(list) => (list, serde_json::Value::Null),
+                            Err(err) => (Vec::new(), serde_json::Value::String(err)),
+                        };
+                        serde_json::json!({
+                            "task": dir.display().to_string(),
+                            "error": error,
+                            "questions": list.iter().map(|q| serde_json::json!({
+                                "id": q.id,
+                                "text": q.text,
+                                "blocking": q.blocking,
+                                "answered": q.answered(),
+                                "context": q.context,
+                                "recommendation": q.recommendation,
+                                "answer": q.answer,
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                ui::safe_println!("{}", serde_json::to_string_pretty(&listed)?);
+                return Ok(());
+            }
+            let mut shown = 0;
+            for dir in &dirs {
+                let list = match questions_of(dir) {
+                    Ok(list) if list.is_empty() => continue,
+                    Ok(list) => list,
+                    Err(err) => {
+                        ui::fail(&err);
+                        continue;
+                    }
+                };
+                shown += 1;
+                ui::safe_println!("\n{} {}", ui::moon("☾"), ui::bold(&util::tilde(dir)));
+                for q in &list {
+                    let state = match (q.blocking, q.answered()) {
+                        (true, false) => ui::amber("blocking · unanswered"),
+                        (false, false) => ui::dim("open"),
+                        (true, true) => ui::green("blocking · answered"),
+                        (false, true) => ui::green("answered"),
+                    };
+                    ui::safe_println!("  {} {}  {}", ui::bold(&q.id), state, q.text);
+                    if let Some(answer) = &q.answer {
+                        ui::safe_println!("      {}", ui::dim(&format!("→ {answer}")));
+                    } else {
+                        ui::safe_println!(
+                            "      {}",
+                            ui::dim(&format!(
+                                "answer: sleepytoken answer {} {} \"...\"",
+                                util::tilde(dir),
+                                q.id
+                            ))
+                        );
+                    }
+                }
+            }
+            if shown == 0 {
+                ui::step(
+                    "no task left a question (a run writes them when the config has `[handoff] questions = true`)",
+                );
+            }
+            Ok(())
+        }
+        Cmd::Answer { task, id, answer } => {
+            let dir = util::expand(&task.to_string_lossy());
+            let state = tasks::state_dir_at(&dir).with_context(|| {
+                format!(
+                    "{} has no TASK.md, so it is not a task folder",
+                    util::tilde(&dir)
+                )
+            })?;
+            let path = state.join(questions::FILE);
+            let text = std::fs::read_to_string(&path).with_context(|| {
+                format!(
+                    "no {} in {}: this task left no questions",
+                    questions::FILE,
+                    util::tilde(&state)
+                )
+            })?;
+            let rewritten = questions::answer(&text, &id, &answer.join(" ")).map_err(|err| {
+                anyhow::anyhow!("answering {id} in {}: {err}", util::tilde(&path))
+            })?;
+            std::fs::write(&path, rewritten)
+                .with_context(|| format!("writing {}", util::tilde(&path)))?;
+            ui::ok(&format!("answered {id} in {}", util::tilde(&path)));
+            let list = questions::read(&path).unwrap_or_default();
+            match questions::blocking_open(&list) {
+                Some(next) => ui::step(&format!(
+                    "{} is still blocking, so the task waits until you answer it",
+                    next.id
+                )),
+                None => ui::step("nothing else is blocking: the next night carries this task on"),
+            }
+            Ok(())
+        }
+        Cmd::Post { task, issue, yes } => {
+            let dir = util::expand(&task.to_string_lossy());
+            let state = tasks::state_dir_at(&dir).with_context(|| {
+                format!(
+                    "{} has no TASK.md, so it is not a task folder",
+                    util::tilde(&dir)
+                )
+            })?;
+            let asked = match &issue {
+                Some(url) => Some(post::parse_issue(url).with_context(|| {
+                    format!("--issue {url} is not a GitHub issue or pull request URL")
+                })?),
+                None => None,
+            };
+            let draft = post::Draft::read(&state, asked)?;
+            let Some(url) = draft.url.clone() else {
+                bail!(
+                    "{} does not name an issue: pass --issue https://github.com/owner/repo/issues/12",
+                    util::tilde(&draft.path)
+                );
+            };
+            ui::step(&format!("the comment for {url}:"));
+            ui::safe_println!();
+            ui::safe_print!("{}\n", draft.body.trim_end());
+            ui::safe_println!();
+            if draft.hidden > 0 {
+                ui::step(&format!(
+                    "{} hidden, so the text above is what would be posted",
+                    report::count(draft.hidden, "value", "values")
+                ));
+            }
+            if !yes {
+                ui::step("nothing was posted: run it again with --yes to post this");
+                return Ok(());
+            }
+            let marker = night::running_marker();
+            if marker.is_file() {
+                bail!(
+                    "a night is running ({}): a comment is posted by a person, not during a run. Try again when the night ends, or delete that file if no night is running",
+                    util::tilde(&marker)
+                );
+            }
+            let printed = post::publish(&url, &draft.body)?;
+            ui::ok(&format!(
+                "posted{}",
+                if printed.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {printed}")
+                }
+            ));
+            Ok(())
+        }
         Cmd::Report { night, json } => {
             let dir = latest_night(&cfg, night)?;
             let report = dir.join("REPORT.md");
@@ -599,6 +792,25 @@ fn agent_status_json(
         "blocked_until": usage.and_then(|u| u.blocked_until).map(|t| t.to_rfc3339()),
         "note": usage.and_then(|u| u.note.clone()),
     })
+}
+
+/// The questions a task folder left, read from the state folder that holds its `TASK.md`.
+fn questions_of(dir: &std::path::Path) -> std::result::Result<Vec<questions::Question>, String> {
+    let state = tasks::state_dir_at(dir).ok_or_else(|| {
+        format!(
+            "{} has no TASK.md, so it is not a task folder",
+            util::tilde(dir)
+        )
+    })?;
+    questions::read(&state.join(questions::FILE))
+}
+
+/// The task folders of the latest night, which is where a finished run leaves its questions.
+fn night_task_dirs(cfg: &config::Config) -> Result<Vec<PathBuf>> {
+    let night = latest_night(cfg, None)?;
+    let text = std::fs::read_to_string(night.join("tasks.json")).unwrap_or_default();
+    let list: Vec<tasks::Task> = serde_json::from_str(&text).unwrap_or_default();
+    Ok(list.into_iter().map(|t| t.dir).collect())
 }
 
 /// The morning report as JSON, for `report --json`.

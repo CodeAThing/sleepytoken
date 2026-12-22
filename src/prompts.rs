@@ -1,4 +1,6 @@
+use crate::config::Handoff;
 use crate::ideas::Candidate;
+use crate::questions::Question;
 
 pub const RULES: &str = "Rules for this unattended run (the user is asleep and will read your work in the morning):
 - Never ask the user anything. When something is unclear, decide, and write the decision and the reason in NOTES.md.
@@ -149,14 +151,77 @@ Reply with only a JSON array, no prose, in this shape:
     )
 }
 
-pub fn grill(kind: &str, in_subdir: bool) -> String {
-    let prefix = if in_subdir { ".sleepytoken/" } else { "" };
-    let task_md = format!("{prefix}TASK.md");
-    let grill_md = format!("{prefix}GRILL.md");
-    let spec_md = format!("{prefix}SPEC.md");
-    let notes_md = format!("{prefix}NOTES.md");
-    let rules = RULES.replace("NOTES.md", &notes_md);
-    let deliverable = match kind {
+/// What one run is given beyond its task: where its state files are, what it may leave for the
+/// user to finish, and the questions that already have answers.
+pub struct Brief<'a> {
+    pub kind: &'a str,
+    pub in_subdir: bool,
+    pub handoff: &'a Handoff,
+    pub asked: &'a [Question],
+}
+
+impl Brief<'_> {
+    fn state(&self, name: &str) -> String {
+        let prefix = if self.in_subdir { ".sleepytoken/" } else { "" };
+        format!("{prefix}{name}")
+    }
+
+    /// The rules with the notes path, and the question rule this run really has.
+    fn rules(&self) -> String {
+        let mut rules = RULES.replace("NOTES.md", &self.state("NOTES.md"));
+        if !self.handoff.questions {
+            return rules;
+        }
+        let questions_md = self.state(crate::questions::FILE);
+        rules = rules.replace(
+            "- Never ask the user anything. When something is unclear, decide,",
+            "- Never ask the user anything, and never wait for an answer. When something is unclear, decide,",
+        );
+        rules.push_str(&format!(
+            "\n- A decision is the user's, not yours, only when it spends their money, changes data they would not forgive losing, or is a choice they asked to keep. Write at most {} of those to {questions_md} in the shape below and work around them.",
+            crate::questions::MAX_QUESTIONS
+        ));
+        rules
+    }
+
+    /// `QUESTIONS.md`: how to leave a decision the agent will not make alone.
+    fn questions(&self) -> String {
+        if !self.handoff.questions {
+            return String::new();
+        }
+        let questions_md = self.state(crate::questions::FILE);
+        format!(
+            "\n## Questions for the user\n\nMost decisions are yours tonight. A decision is the user's only when it spends their money, changes data they would not forgive losing, or is a choice they asked to keep. At most {} of those. Write {} in exactly this shape:\n\n# Questions for you\n\n## Q1 (blocking): the question, one line?\n\nContext: what it depends on, quoting their notes or this folder.\n\nRecommendation: what you would do, and why, so one word answers it.\n\nAnswer:\n\n`(blocking)` stops this task until they answer it; `(not blocking)` lets you carry on and they read the answer later. Leave the `Answer:` line empty. Every question needs `Context:` and `Recommendation:`.\n",
+            crate::questions::MAX_QUESTIONS,
+            questions_md
+        )
+    }
+
+    /// `ISSUE_COMMENT.md`: the comment a person could post on the task's issue, as a draft.
+    fn draft(&self) -> String {
+        if !self.handoff.drafts {
+            return String::new();
+        }
+        format!(
+            "\n## The comment on the issue\n\nWhen {} names a GitHub issue or pull request and the change is worth reviewing, write {}: the comment you would leave there. Say what changed, how to try it in one or two commands, what you checked and what is left. Short, plain, no headings. It is a draft: nothing is posted, and the user decides whether it goes.\n",
+            self.state("TASK.md"),
+            self.state("ISSUE_COMMENT.md")
+        )
+    }
+
+    /// What the user decided since the last run, when there is anything.
+    fn answers(&self) -> String {
+        crate::questions::prompt_section(self.asked)
+    }
+}
+
+pub fn grill(brief: &Brief) -> String {
+    let task_md = brief.state("TASK.md");
+    let grill_md = brief.state("GRILL.md");
+    let spec_md = brief.state("SPEC.md");
+    let rules = brief.rules();
+    let handoff = format!("{}{}{}", brief.questions(), brief.draft(), brief.answers());
+    let deliverable = match brief.kind {
         "research" => "a research report",
         "fix" => "a change in this repository",
         _ => "a working project",
@@ -171,7 +236,7 @@ How to grill:
 - Each round's answers open the next round. Keep going until every branch is visited and nothing is silently assumed.
 
 Write every round, questions and answers, to {grill_md}. Then write {spec_md}: the goal, each decision and its reason, exactly what will exist by morning ({deliverable}), what is out of scope tonight, and how to check it works. Do not write any code in this step.
-
+{handoff}
 {rules}"
     )
 }
@@ -182,20 +247,20 @@ pub enum BuildMode {
     Continuing,
 }
 
-pub fn build(kind: &str, mode: BuildMode, in_subdir: bool) -> String {
-    let prefix = if in_subdir { ".sleepytoken/" } else { "" };
-    let task_md = format!("{prefix}TASK.md");
-    let spec_md = format!("{prefix}SPEC.md");
-    let notes_md = format!("{prefix}NOTES.md");
-    let done_md = format!("{prefix}DONE.md");
-    let rules = RULES.replace("NOTES.md", &notes_md);
+pub fn build(brief: &Brief, mode: BuildMode) -> String {
+    let task_md = brief.state("TASK.md");
+    let spec_md = brief.state("SPEC.md");
+    let notes_md = brief.state("NOTES.md");
+    let done_md = brief.state("DONE.md");
+    let rules = brief.rules();
+    let handoff = format!("{}{}{}", brief.questions(), brief.draft(), brief.answers());
     let resume = match mode {
         BuildMode::Continuing => format!(
             "Another agent already worked on this and stopped (usually at its usage limit). Read {notes_md} first and continue from where it stopped; do not start over.\n\n"
         ),
         BuildMode::Fresh => String::new(),
     };
-    let work = match kind {
+    let work = match brief.kind {
         "research" => format!(
             "Do the research {spec_md} describes. Read primary sources, and cite every claim with a link. Write the result to REPORT.md: the answer first, then the evidence, then open questions."
         ),
@@ -210,7 +275,7 @@ pub fn build(kind: &str, mode: BuildMode, in_subdir: bool) -> String {
         "{resume}Read {task_md} and {spec_md}. {work}
 
 After each milestone, update {notes_md} with what is done, what is next and any open problem, so another agent could take over at any moment. Check that it works: build it, run the tests, or run it. When the task is complete, write {done_md}: what was made, how to try it in one or two commands, what was checked and how, and what is left.
-
+{handoff}
 {rules}"
     )
 }
@@ -219,19 +284,77 @@ After each milestone, update {notes_md} with what is done, what is next and any 
 mod tests {
     use super::*;
 
+    fn brief<'a>(kind: &'a str, in_subdir: bool, handoff: &'a Handoff) -> Brief<'a> {
+        Brief {
+            kind,
+            in_subdir,
+            handoff,
+            asked: &[],
+        }
+    }
+
     #[test]
     fn prompts_carry_the_rules() {
-        assert!(grill("build", false).contains("never guess"));
-        assert!(grill("build", false).contains("Source: guess"));
-        assert!(grill("build", false).contains("Never git push"));
-        assert!(grill("fix", true).contains(".sleepytoken/SPEC.md"));
-        let cont = build("fix", BuildMode::Continuing, true);
+        let plain = Handoff::default();
+        assert!(grill(&brief("build", false, &plain)).contains("never guess"));
+        assert!(grill(&brief("build", false, &plain)).contains("Source: guess"));
+        assert!(grill(&brief("build", false, &plain)).contains("Never git push"));
+        assert!(grill(&brief("fix", true, &plain)).contains(".sleepytoken/SPEC.md"));
+        let cont = build(&brief("fix", true, &plain), BuildMode::Continuing);
         assert!(cont.starts_with("Another agent"));
         assert!(cont.contains(".sleepytoken/NOTES.md"));
         assert!(cont.contains(".sleepytoken/DONE.md"));
-        assert!(build("research", BuildMode::Fresh, false).contains("REPORT.md"));
+        let research = build(&brief("research", false, &plain), BuildMode::Fresh);
+        assert!(research.contains("REPORT.md"));
         assert!(pick(&[], 3, &["a".into()], &[]).contains("already picked"));
         assert!(pick(&[], 3, &[], &["old".into()]).contains("already built on earlier nights"));
+    }
+
+    #[test]
+    fn the_handoff_work_is_asked_for_only_when_it_is_on() {
+        let plain = Handoff::default();
+        for prompt in [
+            grill(&brief("build", false, &plain)),
+            build(&brief("build", false, &plain), BuildMode::Fresh),
+        ] {
+            assert!(!prompt.contains("QUESTIONS.md"), "{prompt}");
+            assert!(!prompt.contains("ISSUE_COMMENT.md"), "{prompt}");
+            // Off, the rule is the old one: never ask, decide.
+            assert!(prompt.contains("Never ask the user anything."), "{prompt}");
+        }
+        let both = Handoff {
+            drafts: true,
+            questions: true,
+        };
+        let prompt = build(&brief("fix", true, &both), BuildMode::Fresh);
+        assert!(prompt.contains(".sleepytoken/QUESTIONS.md"), "{prompt}");
+        assert!(prompt.contains("(blocking)"), "{prompt}");
+        assert!(prompt.contains(".sleepytoken/ISSUE_COMMENT.md"), "{prompt}");
+        assert!(prompt.contains("never wait for an answer"), "{prompt}");
+        assert!(!prompt.contains("Never ask the user anything."), "{prompt}");
+    }
+
+    #[test]
+    fn an_answered_question_reaches_the_next_run() {
+        let both = Handoff {
+            drafts: false,
+            questions: true,
+        };
+        let asked = crate::questions::parse(
+            "## Q1 (blocking): Which zone?\n\nAnswer: the zone the output names\n",
+        )
+        .unwrap();
+        let prompt = build(
+            &Brief {
+                kind: "build",
+                in_subdir: false,
+                handoff: &both,
+                asked: &asked,
+            },
+            BuildMode::Continuing,
+        );
+        assert!(prompt.contains("do not reopen"), "{prompt}");
+        assert!(prompt.contains("the zone the output names"), "{prompt}");
     }
 
     fn idea(id: usize, text: String) -> Candidate {

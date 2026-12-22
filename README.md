@@ -191,6 +191,26 @@ line when you have no fix worktree left. Checkpoint commits use
 `--no-verify`, so your repository's `pre-commit` and `commit-msg` hooks do not run on them and a
 failing check never loses work; run your hooks on the branch before you merge or push it.
 
+### Decisions it will not make alone
+
+Off by default. With `[handoff] questions = true` a run may write `QUESTIONS.md` next to its other state files for a decision that is really yours: something that spends your money, changes data you would not forgive losing, or a choice you asked to keep. A question marked `blocking` stops that task until you answer it; the next run leaves it alone instead of guessing, and says so in the report.
+
+```sh
+sleepytoken questions          # what this night's tasks left, and which ones wait on you
+sleepytoken answer ~/sleepytoken/2026-12-08/fix-the-login-loop Q1 "the zone the output names"
+```
+
+The answer reaches the next run as a decision it may not reopen. Everything the agent can settle itself it still decides and writes into `NOTES.md`.
+
+### The comment on the issue
+
+Off by default. With `[handoff] drafts = true`, a task that came from a GitHub issue may write `ISSUE_COMMENT.md`: the comment it would leave there. Nothing is posted at night. `sleepytoken post <folder>` shows that comment with anything secret-shaped hidden, and posts exactly what it showed only when you add `--yes`, outside any run.
+
+```sh
+sleepytoken post ~/sleepytoken/2026-12-08/fix-the-login-loop
+sleepytoken post ~/sleepytoken/2026-12-08/fix-the-login-loop --yes
+```
+
 ## Commands
 
 | Command | Does |
@@ -201,6 +221,8 @@ failing check never loses work; run your hooks on the branch before you merge or
 | `sleepytoken pin <text>` | queue something for the next night; `--repo ~/code/app` makes it a fix in that git repository, on a branch of its own (the same goes for `run [prompt] --repo`) |
 | `sleepytoken report [night]` | the latest morning report, or the one of a night folder like `sleepytoken report ~/sleepytoken/2026-12-08` (`--json`) |
 | `sleepytoken replay [night]` | play the latest night, or a night folder like `sleepytoken replay ~/sleepytoken/2026-12-08`, back in a few seconds (`--seconds 20`), made for screen recordings |
+| `sleepytoken questions [folder]` | the questions this night's tasks left, and which ones wait on an answer (`--json`); `sleepytoken answer <folder> Q1 "..."` records one |
+| `sleepytoken post <folder>` | the comment a task drafted for its issue, with secrets hidden; `--yes` posts it, `--issue <url>` names the issue (see [Decisions it will not make alone](#decisions-it-will-not-make-alone) and [The comment on the issue](#the-comment-on-the-issue)) |
 | `sleepytoken init` | create a starter `~/.sleepytoken/config.toml` tailored to installed agents (`--yes` for no questions, `--force` to overwrite) |
 | `sleepytoken config` | validate and print the active configuration |
 
@@ -236,6 +258,10 @@ daily_requests = 1000           # or give Gemini your account's daily request li
 
 [agents.codex]
 reserve_percent = 20            # keep 20% for the morning (agents with usage; 0 = off)
+
+[handoff]                       # off unless asked for
+drafts = true                   # a task may write ISSUE_COMMENT.md, posted only by `sleepytoken post --yes`
+questions = true                # a run may write QUESTIONS.md; a blocking question stops its task
 
 [agents.mine]                   # any other agent
 command = ["my-agent", "--yes", "{prompt}"]

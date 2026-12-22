@@ -33,6 +33,8 @@ pub struct Options {
     pub first_pick: usize,
     pub picker: Option<String>,
     pub save_at: f64,
+    /// What a run may leave for the user to finish: a drafted issue comment, a question.
+    pub handoff: crate::config::Handoff,
 }
 
 pub struct AgentState {
@@ -55,6 +57,8 @@ impl AgentState {
 
 struct Shared {
     tasks: Vec<Task>,
+    /// Tasks whose question was already announced, so three idle workers say it once.
+    announced: std::collections::BTreeSet<String>,
     agents: Vec<AgentState>,
     candidates: Vec<Candidate>,
     done_titles: Vec<String>,
@@ -422,6 +426,9 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     // Install the handler before the picker, the first agent of the night,
     // starts. With --at it is already installed and this call does nothing.
     let _ = ctrlc::set_handler(runner::request_stop);
+    // From here to the report the night is running, and `sleepytoken post` will not publish
+    // until it ends: a comment that leaves the machine is a person's decision, not a run's.
+    let _running = Running::take();
 
     let mut task_list: Vec<Task> = Vec::new();
     if let Some(prompt) = &opts.prompt {
@@ -611,6 +618,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
 
     let shared = Mutex::new(Shared {
         tasks: task_list,
+        announced: std::collections::BTreeSet::new(),
         agents: states,
         candidates,
         done_titles,
@@ -637,6 +645,54 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     log.emit("end", "", "", &summary);
     report::notify(&summary, cfg.notify_url.as_deref());
     Ok(())
+}
+
+/// Marks a night as running for as long as this value lives, so `sleepytoken post` knows not to
+/// publish anything while agents are working. A night killed outright leaves the file behind;
+/// `post` says so by name instead of guessing that the night is over.
+struct Running(PathBuf);
+
+impl Running {
+    fn take() -> Option<Running> {
+        let dir = util::state_dir();
+        let path = running_marker();
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, std::process::id().to_string()).ok()?;
+        Some(Running(path))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The file a running night leaves behind.
+pub fn running_marker() -> PathBuf {
+    util::state_dir().join("night.pid")
+}
+
+/// Emits an `ask` event for each task this night has not announced yet, and answers how many
+/// tasks wait on the user in total.
+fn announce_waiting(shared: &Mutex<Shared>, log: &Log, me: &str) -> usize {
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting: Vec<(String, String)> = s
+        .tasks
+        .iter()
+        .filter(|t| t.status == Status::Pending)
+        .filter_map(|t| t.waiting_on_user().map(|why| (t.slug.clone(), why)))
+        .collect();
+    let total = waiting.len();
+    let fresh: Vec<(String, String)> = waiting
+        .into_iter()
+        .filter(|(slug, _)| s.announced.insert(slug.clone()))
+        .collect();
+    drop(s);
+    for (slug, why) in fresh {
+        log.emit("ask", me, &slug, &why);
+    }
+    total
 }
 
 fn picker_order(states: &[AgentState], picker: Option<&str>) -> Vec<usize> {
@@ -717,7 +773,8 @@ fn choose(tasks: &[Task], me: &str, ready_peers: &[&str]) -> Option<usize> {
             && ready_peers
                 .iter()
                 .any(|peer| !t.limited_by.iter().any(|a| a == peer));
-        t.status == Status::Pending && !should_yield
+        // A blocking question nobody answered stops this task until the user answers it.
+        t.status == Status::Pending && !should_yield && t.waiting_on_user().is_none()
     };
     let mine = tasks
         .iter()
@@ -909,7 +966,27 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                 sleep_until((Local::now() + chrono::Duration::seconds(5)).min(sched.wake));
                 continue;
             }
-            log.emit("idle", me, "", "nothing left to work on");
+            // Nothing can run: say once which task is waiting on the user, not that the night ran
+            // dry, and end this worker so the report can be written.
+            let waiting = announce_waiting(shared, log, me);
+            if waiting > 0 {
+                log.emit(
+                    "idle",
+                    me,
+                    "",
+                    &format!(
+                        "waiting on your answer to {} before {} can go on",
+                        report::count(waiting, "a question", "questions"),
+                        if waiting == 1 {
+                            "that task"
+                        } else {
+                            "those tasks"
+                        }
+                    ),
+                );
+            } else {
+                log.emit("idle", me, "", "nothing left to work on");
+            }
             break;
         };
 
@@ -920,15 +997,22 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         }
         let grilling = matches!(task.phase(), Phase::Grill);
         let in_subdir = task.branch.is_some();
+        let asked = task.questions().unwrap_or_default();
+        let brief = prompts::Brief {
+            kind: &task.kind,
+            in_subdir,
+            handoff: &opts.handoff,
+            asked: &asked,
+        };
         let (prompt, label) = match task.phase() {
-            Phase::Grill => (prompts::grill(&task.kind, in_subdir), "grilling"),
+            Phase::Grill => (prompts::grill(&brief), "grilling"),
             Phase::Build { continuing } => {
                 let mode = if continuing {
                     prompts::BuildMode::Continuing
                 } else {
                     prompts::BuildMode::Fresh
                 };
-                (prompts::build(&task.kind, mode, in_subdir), "building")
+                (prompts::build(&brief, mode), "building")
             }
         };
         let started = Local::now();
@@ -1043,6 +1127,15 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         }
 
         let mut s = lock();
+        // The run may have left a decision it would not make alone: say so now, while the night
+        // still has a report to write.
+        let waiting = s.tasks[idx].waiting_on_user();
+        if let Some(waiting) = waiting {
+            let slug = s.tasks[idx].slug.clone();
+            if s.announced.insert(slug.clone()) {
+                log.emit("ask", me, &slug, &waiting);
+            }
+        }
         let st = &mut s.agents[i];
         st.record_run(Local::now() - started);
         let ended_externally = match &outcome {

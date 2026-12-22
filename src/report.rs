@@ -222,6 +222,35 @@ pub fn write(
         end.format("%H:%M"),
         count(agents.len(), "agent", "agents"),
     );
+    // What stopped at a decision: read before the rest, because it is the one thing the user has
+    // to do something about.
+    let mut waiting = String::new();
+    for t in tasks {
+        let list = match crate::questions::read(&t.questions_path()) {
+            Ok(list) => list,
+            Err(err) => {
+                waiting.push_str(&format!(
+                    "\n- **{}** (`{}`): its `QUESTIONS.md` cannot be read ({err}). Fix or delete it and the task goes on.\n",
+                    t.title,
+                    util::tilde(&t.dir)
+                ));
+                continue;
+            }
+        };
+        for q in list.iter().filter(|q| q.blocking && !q.answered()) {
+            let folder = util::tilde(&t.dir);
+            waiting.push_str(&format!(
+                "\n- **{}** (`{folder}`): {} {}\n  Answer it: `sleepytoken answer {folder} {} \"...\"`\n",
+                t.title, q.id, q.text, q.id
+            ));
+        }
+    }
+    if !waiting.is_empty() {
+        s.push_str(&format!(
+            "## Waiting on you\n\nThese tasks stopped at a decision an agent would not make alone. Answer it and the next night carries on.\n{waiting}\n"
+        ));
+    }
+
     let mut guessed = 0;
     let mut section = String::new();
     for t in tasks {
