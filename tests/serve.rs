@@ -160,6 +160,14 @@ fn the_page_serves_status_the_night_and_the_report() {
     assert_eq!(json["events"].as_array().unwrap().len(), 1);
     assert_eq!(json["events"][0]["kind"], "end");
 
+    // A night named in the query is read under `out`, and a path is refused outright.
+    let (status, body) = page.get("/api/report?night=2026-12-08");
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = page.get("/api/report?night=../2026-12-08");
+    assert_eq!(status, 400);
+    let (status, _) = page.get("/api/report?night=%2Ftmp");
+    assert_eq!(status, 400);
+
     let (status, body) = page.get("/api/report");
     assert_eq!(status, 200, "{body}");
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();

@@ -424,7 +424,7 @@ fn night(page: &Page, query: &str) -> Response {
     let after: usize = query_value(query, "after")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let Ok(asked) = night_query(query) else {
+    let Ok(asked) = night_query(page, query) else {
         return Response::error(400, "night takes a night folder name, like 2026-12-08");
     };
     let Ok(dir) = crate::latest_night(&page.cfg, asked) else {
@@ -470,7 +470,7 @@ fn night(page: &Page, query: &str) -> Response {
 }
 
 fn report(page: &Page, query: &str) -> Response {
-    let Ok(asked) = night_query(query) else {
+    let Ok(asked) = night_query(page, query) else {
         return Response::error(400, "night takes a night folder name, like 2026-12-08");
     };
     let Ok(dir) = crate::latest_night(&page.cfg, asked) else {
@@ -515,18 +515,19 @@ fn pin(page: &Page, req: &Request) -> Response {
     }
 }
 
-/// The night a request names: a bare folder name under `out`, never a path, so the page cannot
-/// be asked for a `REPORT.md` anywhere on the machine.
-fn night_query(query: &str) -> std::result::Result<Option<std::path::PathBuf>, ()> {
+/// The night a request names: a bare folder name, looked up under `out` and nowhere else, so the
+/// page cannot be asked for a `REPORT.md` anywhere on the machine.
+fn night_query(page: &Page, query: &str) -> std::result::Result<Option<std::path::PathBuf>, ()> {
     match query_value(query, "night") {
         None => Ok(None),
         Some(name) => {
-            let path = std::path::PathBuf::from(name);
-            if crate::is_bare_night_name(&path) {
-                Ok(Some(path))
-            } else {
-                Err(())
+            let path = std::path::PathBuf::from(&name);
+            if !crate::is_bare_night_name(&path) {
+                return Err(());
             }
+            // Resolved here rather than by `latest_night`, which would take a folder of that name
+            // in the folder `serve` was started in.
+            Ok(Some(page.cfg.out_dir().join(name)))
         }
     }
 }
@@ -689,19 +690,23 @@ async function loadStatus() {
   if (data.pinned) document.getElementById('night').title = data.pinned + ' pinned for tonight';
 }
 async function loadNight() {
-  const data = await getJSON('/api/night?after=' + cursor);
   const state = document.getElementById('state');
+  let data = await getJSON('/api/night?after=' + cursor);
   if (data.error) { state.textContent = 'unreachable'; state.className = 'chip'; return; }
   if (!data.night) { state.textContent = 'no night yet'; state.className = 'chip'; return; }
-  state.textContent = data.running ? 'night running' : 'last night';
-  state.className = data.running ? 'chip on' : 'chip';
-  document.getElementById('night').textContent = data.name || data.night;
-  // A new night starts again at zero, and a night with fewer events so far is a new one too:
-  // keeping the old cursor would show nothing until it caught up.
+  // A new night starts again at zero, and a night with fewer events so far is a new one too.
+  // The answer above was fetched with the old cursor, so it skips the new night's first
+  // events: ask again from the start rather than show a tail.
   if (data.night !== shownNight || (data.next || 0) < cursor) {
     shownNight = data.night;
     cursor = 0;
+    document.getElementById('events').textContent = '';
+    data = await getJSON('/api/night?after=0');
+    if (data.error || !data.night) return;
   }
+  state.textContent = data.running ? 'night running' : 'last night';
+  state.className = data.running ? 'chip on' : 'chip';
+  document.getElementById('night').textContent = data.name || data.night;
   const box = document.getElementById('events');
   if (cursor === 0) box.textContent = '';
   const events = data.events || [];
@@ -928,14 +933,22 @@ mod tests {
     }
 
     #[test]
-    fn a_night_is_a_bare_folder_name_and_nothing_else() {
-        assert!(night_query("").unwrap().is_none());
+    fn a_night_is_a_bare_folder_name_under_out_and_nothing_else() {
+        let page = Page {
+            cfg: Config {
+                out: Some("/tmp/nights".into()),
+                ..Config::default()
+            },
+            port: DEFAULT_PORT,
+            ideas: Mutex::new(None),
+        };
+        assert!(night_query(&page, "").unwrap().is_none());
         assert_eq!(
-            night_query("night=2026-12-08").unwrap(),
-            Some(std::path::PathBuf::from("2026-12-08"))
+            night_query(&page, "night=2026-12-08").unwrap(),
+            Some(std::path::PathBuf::from("/tmp/nights/2026-12-08"))
         );
         for no in ["night=../etc", "night=%2Fetc", "night=a/b", "night=/tmp"] {
-            assert!(night_query(no).is_err(), "{no}");
+            assert!(night_query(&page, no).is_err(), "{no}");
         }
     }
 
