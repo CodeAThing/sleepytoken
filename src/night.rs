@@ -1244,6 +1244,55 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
 mod tests {
     use super::*;
 
+    fn task_in(dir: &Path) -> Task {
+        Task {
+            slug: "fix-it".into(),
+            title: "Fix it".into(),
+            kind: "build".into(),
+            why: String::new(),
+            brief: String::new(),
+            repo: None,
+            from: Vec::new(),
+            dir: dir.to_path_buf(),
+            branch: None,
+            status: Status::Pending,
+            agents: Vec::new(),
+            last_agent: None,
+            runs: 0,
+            failures: 0,
+            note: String::new(),
+            limited_by: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_task_with_a_blocking_question_is_left_for_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = task_in(dir.path());
+        std::fs::write(
+            task.questions_path(),
+            "## Q1 (blocking): which zone?\n\nContext: it names one.\n\nAnswer:\n",
+        )
+        .unwrap();
+        assert_eq!(choose(&[task.clone()], "claude", &[]), None);
+        // Answered, the same task is work again.
+        std::fs::write(
+            task.questions_path(),
+            "## Q1 (blocking): which zone?\n\nAnswer: its own\n",
+        )
+        .unwrap();
+        assert_eq!(choose(&[task.clone()], "claude", &[]), Some(0));
+        // Not blocking, it never stopped the task.
+        std::fs::write(
+            task.questions_path(),
+            "## Q1 (not blocking): which zone?\n\nAnswer:\n",
+        )
+        .unwrap();
+        assert_eq!(choose(&[task], "claude", &[]), Some(0));
+    }
+
+    use super::*;
+
     #[test]
     fn the_mining_line_leaves_out_brackets_when_no_source_gave_anything() {
         assert_eq!(

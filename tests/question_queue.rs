@@ -1,6 +1,11 @@
 //! The opt-in handoff, end to end: a run leaves a question, the question stops the task until
 //! it is answered, the answer reaches the next run, and a drafted comment is shown before it is
 //! posted.
+//!
+//! The fake agent is a shell script, as in `tests/night.rs`, so these run where `sh` does. The
+//! parsing, the answering and the gate those scripts exercise have unit tests too: `questions`
+//! in `src/questions.rs`, `post` in `src/post.rs`, and `choose` in `src/night.rs`.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -251,7 +256,6 @@ fn the_handoff_is_off_unless_the_config_asks_for_it() {
     assert!(!prompts.contains("ISSUE_COMMENT.md"), "{prompts}");
 }
 
-#[cfg(unix)]
 #[test]
 fn a_draft_is_shown_first_and_posted_only_with_yes() {
     let (_tmp, root, config) = setup(false);
@@ -346,7 +350,6 @@ fn a_draft_is_shown_first_and_posted_only_with_yes() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn a_night_that_did_not_finish_is_named_when_posting() {
     let (_tmp, root, config) = setup(false);
