@@ -110,6 +110,17 @@ sleepytoken report    # what got done, and where
 sleepytoken replay    # the whole night in 20 seconds
 ```
 
+### Watching a night run
+
+```sh
+sleepytoken serve     # http://127.0.0.1:7317, opened in your browser
+```
+
+A page with each agent and what it has left, the ranked ideas and a button that pins one for the
+next night, tonight's run as it happens (from `events.jsonl`), and the morning report. It listens
+on 127.0.0.1 only and answers nothing whose `Host` is not this machine, so a page on the internet
+cannot reach it. It reads the files the CLI already writes and stores nothing new.
+
 Prebuilt binaries for macOS, Linux and Windows are on each
 [GitHub release](https://github.com/erkamyaman/sleepytoken/releases). It keeps the machine
 awake for the night: `caffeinate` on macOS, `systemd-inhibit` on Linux (skipped when it is not installed) and
@@ -198,6 +209,7 @@ failing check never loses work; run your hooks on the branch before you merge or
 | `sleepytoken run [prompt]` | the night: `--until 07:30` or `--for 6h` (or `1h30m`), `--agents claude,codex`, `--max-tasks 6`, `--run-minutes 60` (longest single agent run, instead of `run_minutes`), `--reserve 20` (keep 20% for the morning on agents that report usage), `--at 23:30` (start later, keeping the machine awake until then), `--out ~/nights` (where this night's folders go, instead of `out` in the config; a relative folder is read from where you run it), `--dry-run` (shows the plan without starting an agent: the prompt and pins that run first, then the top ideas) |
 | `sleepytoken ideas` | the ranked ideas (`--json`, `--limit`) |
 | `sleepytoken status` | every known agent, whether it is installed, and its budget (`--json`) |
+| `sleepytoken serve` | a page on 127.0.0.1 only: agents and their budgets, the ranked ideas with a pin button, tonight's run as it happens, and the morning report (`--port 7317`, `0` for a free one; `--no-open` to leave the browser alone) |
 | `sleepytoken pin <text>` | queue something for the next night; `--repo ~/code/app` makes it a fix in that git repository, on a branch of its own (the same goes for `run [prompt] --repo`) |
 | `sleepytoken report [night]` | the latest morning report, or the one of a night folder like `sleepytoken report ~/sleepytoken/2026-12-08` (`--json`) |
 | `sleepytoken replay [night]` | play the latest night, or a night folder like `sleepytoken replay ~/sleepytoken/2026-12-08`, back in a few seconds (`--seconds 20`), made for screen recordings |

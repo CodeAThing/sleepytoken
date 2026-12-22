@@ -10,6 +10,7 @@ mod prompts;
 mod report;
 mod runner;
 mod schedule;
+mod serve;
 mod sources;
 mod tasks;
 mod ui;
@@ -146,6 +147,19 @@ enum Cmd {
         )]
         seconds: f64,
     },
+    #[command(
+        about = "Open a local page, on 127.0.0.1 only, with your agents, tonight's run and the morning report"
+    )]
+    Serve {
+        #[arg(
+            long,
+            default_value_t = serve::DEFAULT_PORT,
+            help = "Port on 127.0.0.1 (0 picks a free one)"
+        )]
+        port: u16,
+        #[arg(long, help = "Do not open the page in a browser")]
+        no_open: bool,
+    },
     #[command(about = "Create a starter ~/.sleepytoken/config.toml tailored to installed agents")]
     Init {
         #[arg(long, help = "Write defaults without interactive prompts")]
@@ -167,7 +181,7 @@ fn main() {
 
 /// A bare folder name (no path separators, not `.` or `..` or a drive/root prefix),
 /// like `2026-12-16` from `ls ~/sleepytoken`.
-fn is_bare_night_name(path: &std::path::Path) -> bool {
+pub(crate) fn is_bare_night_name(path: &std::path::Path) -> bool {
     let mut components = path.components();
     matches!(
         (components.next(), components.next()),
@@ -175,7 +189,7 @@ fn is_bare_night_name(path: &std::path::Path) -> bool {
     ) && !path.to_string_lossy().chars().any(std::path::is_separator)
 }
 
-fn latest_night(cfg: &config::Config, given: Option<PathBuf>) -> Result<PathBuf> {
+pub(crate) fn latest_night(cfg: &config::Config, given: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(p) = given {
         if p.is_dir() {
             return Ok(p);
@@ -291,7 +305,7 @@ fn pin_text(text: Vec<String>) -> Result<String> {
 }
 
 /// `--repo`: the task written as the queue and the night read it, a fix in that repository.
-fn tag_repo(repo: Option<PathBuf>, text: String) -> Result<String> {
+pub(crate) fn tag_repo(repo: Option<PathBuf>, text: String) -> Result<String> {
     let Some(repo) = repo else {
         return Ok(text);
     };
@@ -383,21 +397,7 @@ fn real_main(cli: Cli) -> Result<()> {
             if limit == 0 {
                 bail!("--limit must be at least 1");
             }
-            cfg.check_days()?;
-            cfg.check_out()?;
-            let every = agents::all(&cfg);
-            let (items, reports) = sources::collect(&cfg, &every);
-            let done_texts: Vec<String> = tasks::load_history()
-                .into_iter()
-                .flat_map(|h| {
-                    let mut v = vec![h.title];
-                    if !h.brief.is_empty() {
-                        v.push(h.brief);
-                    }
-                    v
-                })
-                .collect();
-            let ranked = ideas::rank(items, limit, &done_texts);
+            let (ranked, reports) = mine_ranked(&cfg, limit)?;
             if json {
                 ui::safe_println!("{}", serde_json::to_string_pretty(&ranked)?);
                 return Ok(());
@@ -431,39 +431,14 @@ fn real_main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Serve { port, no_open } => serve::run(cfg, port, !no_open),
         Cmd::Status { json } => {
-            let rejected = agents::account_problems(&cfg, |k| std::env::var(k).ok());
-            let listed = |a: &agents::Agent| !rejected.iter().any(|(n, _)| *n == a.name);
             if json {
-                let agents: Vec<serde_json::Value> = agents::with_disabled(&cfg)
-                    .iter()
-                    .filter(|a| listed(a))
-                    .map(|agent| {
-                        let enabled = !agents::is_disabled(&cfg, &agent.name);
-                        let usage = agent
-                            .path
-                            .as_ref()
-                            .filter(|_| enabled)
-                            .map(|_| usage::read(agent));
-                        agent_status_json(
-                            &agent.name,
-                            agent.path.is_some(),
-                            enabled,
-                            usage.as_ref(),
-                        )
-                    })
-                    .collect();
-                let queued = std::fs::read_to_string(night::queue_path()).unwrap_or_default();
-                ui::safe_println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "agents": agents,
-                        "pinned": tasks::queue_items(&queued).len(),
-                        "remembered": tasks::load_history().len(),
-                    }))?
-                );
+                ui::safe_println!("{}", serde_json::to_string_pretty(&status_json(&cfg))?);
                 return Ok(());
             }
+            let rejected = agents::account_problems(&cfg, |k| std::env::var(k).ok());
+            let listed = |a: &agents::Agent| !rejected.iter().any(|(n, _)| *n == a.name);
             ui::banner(env!("CARGO_PKG_VERSION"));
             // An account the config names wrongly is left out of the list below: say why.
             for (name, msg) in &rejected {
@@ -513,30 +488,12 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Cmd::Pin { text, repo } => {
             let text = tag_repo(repo, pin_text(text)?)?;
-            let path = night::queue_path();
-            // The same thing pinned twice would run as two tasks tonight.
-            let line = text.replace('\n', " ");
-            let queued = std::fs::read_to_string(&path).unwrap_or_default();
-            let wanted = same_pin_text(line.trim());
-            if tasks::queue_items(&queued)
-                .iter()
-                .any(|item| same_pin_text(item) == wanted)
-            {
-                ui::ok(&format!("already pinned for tonight: {}", line.trim()));
-                return Ok(());
+            match pin_queued(&text)? {
+                PinOutcome::Added(line) => ui::ok(&format!("pinned for tonight: {line}")),
+                PinOutcome::Already(line) => {
+                    ui::ok(&format!("already pinned for tonight: {line}"));
+                }
             }
-            let dir = path
-                .parent()
-                .map(std::path::Path::to_path_buf)
-                .unwrap_or_else(util::state_dir);
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .with_context(|| format!("writing {}", path.display()))?;
-            writeln!(f, "- {line}").with_context(|| format!("writing {}", path.display()))?;
-            ui::ok(&format!("pinned for tonight: {line}"));
             Ok(())
         }
         Cmd::Report { night, json } => {
@@ -582,6 +539,94 @@ fn real_main(cli: Cli) -> Result<()> {
     }
 }
 
+/// What a pin did to the queue: the line it queued, and whether it was already there.
+pub(crate) enum PinOutcome {
+    Added(String),
+    Already(String),
+}
+
+/// Queues a line for tonight unless the same thing is already pinned, so a pin never runs twice.
+/// `text` is a queue line as `pin` writes it, `[repo <folder>] <task>` or plain text.
+pub(crate) fn pin_queued(text: &str) -> Result<PinOutcome> {
+    let path = night::queue_path();
+    let line = text.replace('\n', " ");
+    let queued = std::fs::read_to_string(&path).unwrap_or_default();
+    let wanted = same_pin_text(line.trim());
+    if tasks::queue_items(&queued)
+        .iter()
+        .any(|item| same_pin_text(item) == wanted)
+    {
+        return Ok(PinOutcome::Already(line.trim().to_string()));
+    }
+    let dir = path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(util::state_dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    writeln!(f, "- {line}").with_context(|| format!("writing {}", path.display()))?;
+    Ok(PinOutcome::Added(line.trim().to_string()))
+}
+
+/// A pin from the page: the same checks the `pin` command makes, so `continue <folder>` and
+/// `--repo` behave the same whether a person typed them or clicked.
+pub(crate) fn pin_from_page(text: &str, repo: Option<&str>) -> Result<PinOutcome> {
+    let repo = repo.map(|r| util::expand(r.trim()));
+    pin_queued(&tag_repo(repo, pin_text(vec![text.to_string()])?)?)
+}
+
+/// Every agent's status and the queue as JSON, for `status --json`, and for the page.
+pub(crate) fn status_json(cfg: &config::Config) -> serde_json::Value {
+    let rejected = agents::account_problems(cfg, |k| std::env::var(k).ok());
+    let listed = |a: &agents::Agent| !rejected.iter().any(|(n, _)| *n == a.name);
+    let agents: Vec<serde_json::Value> = agents::with_disabled(cfg)
+        .iter()
+        .filter(|a| listed(a))
+        .map(|agent| {
+            let enabled = !agents::is_disabled(cfg, &agent.name);
+            let usage = agent
+                .path
+                .as_ref()
+                .filter(|_| enabled)
+                .map(|_| usage::read(agent));
+            agent_status_json(&agent.name, agent.path.is_some(), enabled, usage.as_ref())
+        })
+        .collect();
+    let queued = std::fs::read_to_string(night::queue_path()).unwrap_or_default();
+    serde_json::json!({
+        "agents": agents,
+        "pinned": tasks::queue_items(&queued).len(),
+        "remembered": tasks::load_history().len(),
+    })
+}
+
+/// The ideas mined from every source, ranked, and what each source found. The page and `ideas`
+/// read them the same way, so what it shows is what the command prints.
+pub(crate) fn mine_ranked(
+    cfg: &config::Config,
+    limit: usize,
+) -> Result<(Vec<ideas::Candidate>, Vec<sources::SourceReport>)> {
+    cfg.check_days()?;
+    cfg.check_out()?;
+    let every = agents::all(cfg);
+    let (items, reports) = sources::collect(cfg, &every);
+    let done_texts: Vec<String> = tasks::load_history()
+        .into_iter()
+        .flat_map(|h| {
+            let mut v = vec![h.title];
+            if !h.brief.is_empty() {
+                v.push(h.brief);
+            }
+            v
+        })
+        .collect();
+    Ok((ideas::rank(items, limit, &done_texts), reports))
+}
+
 /// One agent's status as JSON, for `status --json` (scripts and UIs).
 fn agent_status_json(
     name: &str,
@@ -602,7 +647,7 @@ fn agent_status_json(
 }
 
 /// The morning report as JSON, for `report --json`.
-fn report_json(night: &std::path::Path, report: &str) -> serde_json::Value {
+pub(crate) fn report_json(night: &std::path::Path, report: &str) -> serde_json::Value {
     serde_json::json!({
         "night": night.display().to_string(),
         "report": report,

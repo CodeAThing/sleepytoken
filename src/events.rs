@@ -18,6 +18,12 @@ pub struct Event {
     pub task: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub msg: String,
+    /// `msg` without the terminal colour codes, written only when stripping one changed
+    /// something: an event whose message is plain text carries no copy. A page or a script
+    /// reads this instead of decoding escape codes; an older log has none, so `msg` is the
+    /// fallback.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 #[derive(Default)]
@@ -38,13 +44,7 @@ impl Log {
     }
 
     pub fn emit(&self, kind: &str, agent: &str, task: &str, msg: &str) {
-        let event = Event {
-            t: Local::now(),
-            kind: kind.into(),
-            agent: agent.into(),
-            task: task.into(),
-            msg: msg.into(),
-        };
+        let event = event_now(kind, agent, task, msg);
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = guard.as_mut()
             && let Ok(line) = serde_json::to_string(&event)
@@ -52,6 +52,18 @@ impl Log {
             let _ = writeln!(f, "{line}");
         }
         show(&event);
+    }
+}
+
+fn event_now(kind: &str, agent: &str, task: &str, msg: &str) -> Event {
+    let plain = ui::strip_ansi(msg);
+    Event {
+        t: Local::now(),
+        kind: kind.into(),
+        agent: agent.into(),
+        task: task.into(),
+        msg: msg.into(),
+        text: if plain == msg { String::new() } else { plain },
     }
 }
 
@@ -160,6 +172,19 @@ mod tests {
         let line = closing("end", "2 done, 0 in progress");
         assert!(line.contains("good morning"), "{line}");
         assert!(line.contains("2 done, 0 in progress"), "{line}");
+    }
+
+    #[test]
+    fn a_colourful_line_keeps_a_plain_copy() {
+        let coloured = event_now("agent", "claude", "", "\u{1b}[2m42% left\u{1b}[0m");
+        assert!(coloured.msg.contains('\u{1b}'));
+        assert_eq!(coloured.text, "42% left");
+        // A message without codes is written once, not twice.
+        let plain = serde_json::to_string(&event_now("agent", "claude", "", "42% left")).unwrap();
+        assert!(!plain.contains("\"text\""), "{plain}");
+        // A log written before `text` existed still reads.
+        let old = r#"{"t":"2026-12-08T23:00:00+05:30","kind":"end","msg":"bye"}"#;
+        assert_eq!(serde_json::from_str::<Event>(old).unwrap().text, "");
     }
 
     #[test]
