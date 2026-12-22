@@ -128,9 +128,10 @@ fn the_page_serves_status_the_night_and_the_report() {
     assert_eq!(status, 200, "{body}");
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(json["agents"].is_array(), "{body}");
+    // Compared as a path: Windows writes the same folder with a `\` between the two.
     assert_eq!(
-        json["night"],
-        root.join("nights/2026-12-08").display().to_string()
+        std::path::Path::new(json["night"].as_str().unwrap()),
+        root.join("nights").join("2026-12-08")
     );
 
     let (status, body) = page.get("/api/night");
