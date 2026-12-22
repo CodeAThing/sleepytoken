@@ -560,7 +560,7 @@ fn format_show_with(
             if let Some(dir) = &over.config_dir {
                 notes.push(format!("config_dir {dir}"));
             }
-            if over.network == Some(false) {
+            if over.network == Some(false) && over.enabled != Some(false) {
                 notes.push("network off".to_string());
             }
             let mut invalid_patterns = Vec::new();
@@ -1345,6 +1345,10 @@ limit_patterns = ["", "out of tokens"]
         let cfg: Config = toml::from_str("[agents.codex]\nnetwork = false\n").unwrap();
         let shown = ui::strip_ansi(&show(&cfg, None).unwrap());
         assert!(shown.contains("network off"), "{shown}");
+        let cfg: Config =
+            toml::from_str("[agents.codex]\nenabled = false\nnetwork = false\n").unwrap();
+        let shown = ui::strip_ansi(&show(&cfg, None).unwrap());
+        assert!(!shown.contains("network off"), "{shown}");
         let cfg: Config = toml::from_str("[agents.claude]\nnetwork = false\n").unwrap();
         let err = show(&cfg, None).unwrap_err().to_string();
         assert!(

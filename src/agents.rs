@@ -568,11 +568,6 @@ pub fn account_problems(
                 Err(msg) => problems.push((name.clone(), msg)),
             }
         }
-        // After `like` and `config_dir`: `check_agents` shows the first problem, and removing
-        // `network` must not be the advice while a mistake there makes a codex agent look like another.
-        if let Some(msg) = network_problem(name, over) {
-            problems.push((name.clone(), msg.to_string()));
-        }
     }
     let mut seen: Vec<(String, &'static str, String)> = Vec::new();
     for base in ["claude", "codex"] {
@@ -605,6 +600,16 @@ pub fn account_problems(
             ));
         } else {
             seen.push((name, base, dir));
+        }
+    }
+    // Last, and only for an agent with nothing else wrong: removing `network` must not be the
+    // advice while a mistake in `like` or `config_dir` makes a codex agent look like another.
+    for (name, over) in &cfg.agents {
+        if over.enabled == Some(false) || problems.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        if let Some(msg) = network_problem(name, over) {
+            problems.push((name.clone(), msg.to_string()));
         }
     }
     problems
@@ -641,8 +646,7 @@ fn apply(agent: &mut Agent, over: &AgentOverride) {
     // `command = []` names nothing to run: a built-in agent keeps its own command.
     if let Some(cmd) = over.command.as_ref().filter(|cmd| !cmd.is_empty()) {
         agent.command = cmd.clone();
-    }
-    if over.network == Some(false) {
+    } else if over.network == Some(false) {
         for part in agent.command.iter_mut().filter(|part| *part == NETWORK_ON) {
             *part = NETWORK_OFF.to_string();
         }
@@ -1002,10 +1006,20 @@ command = ["/bin/echo"]
                 "command cannot be used with like",
             ),
         ] {
-            let err = account(name, body).check_agents().unwrap_err().to_string();
-            if !err.starts_with(&format!("[agents.{name}] {expected}")) {
-                wrong.push(err);
+            let found = problem(&account(name, body));
+            if found.lines().count() != 1 || !found.starts_with(&format!("{name}: {expected}")) {
+                wrong.push(found);
             }
+        }
+        // The shared folder is found after every entry was read.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().display();
+        let found = problem(&cfg_from(&format!(
+            "[agents.a]\nlike = \"claude\"\nconfig_dir = '{dir}'\n\
+             [agents.b]\nlike = \"claude\"\nconfig_dir = '{dir}'\nnetwork = false\n"
+        )));
+        if found.lines().count() != 1 || !found.contains("folder a uses too") {
+            wrong.push(found);
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
