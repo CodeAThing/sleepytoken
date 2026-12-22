@@ -48,6 +48,9 @@ pub struct AgentOverride {
     /// The folder of that account, like `~/.claude-work`: it is set as `CLAUDE_CONFIG_DIR`
     /// (or `CODEX_HOME` for codex), and sessions and limits are read from it.
     pub config_dir: Option<String>,
+    /// `false` runs the built-in Codex command without network access for its shell commands.
+    /// Only for codex and `like = "codex"`, without a `command`.
+    pub network: Option<bool>,
 }
 
 impl Config {
@@ -75,7 +78,7 @@ impl Config {
 
     /// Every `like` and `config_dir` must name an account sleepytoken can run: a built-in agent
     /// with a home variable, a folder of its own, and no `command` that would drop the built-in
-    /// safety list.
+    /// safety list. `network` must be on an agent that runs the built-in Codex command.
     pub fn check_agents(&self) -> Result<()> {
         if let Some((name, msg)) = crate::agents::account_problems(self, |k| std::env::var(k).ok())
             .into_iter()

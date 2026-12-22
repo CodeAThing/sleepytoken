@@ -123,7 +123,7 @@ Every agent installed on your `PATH` takes part. Each one runs headless, in the 
 | Agent | Runs as | Knows its budget from |
 | --- | --- | --- |
 | Claude Code | `claude -p`, edits accepted, `Bash` allowed with `git push`, `gh`, `npm publish` and `cargo publish` blocked | its session logs: limit messages and reset time |
-| Codex | `codex exec --sandbox workspace-write`, network access on | its session files: 5-hour and weekly windows, used percent and reset time |
+| Codex | `codex exec --sandbox workspace-write`, network access on (`network = false` turns it off) | its session files: 5-hour and weekly windows, used percent and reset time |
 | Gemini CLI | `gemini --approval-mode yolo`, nothing blocked | its quota message; with `daily_requests` set, an estimate from the replies in its session files over the last 24 hours (it stores no quota itself) |
 | Antigravity CLI (`agy`) | `agy -p --mode accept-edits --sandbox`, `proceed-in-sandbox`, `git push`, `gh` and publishing denied | `agy usage --json`: 5-hour and weekly windows, remaining percent and reset time |
 | Grok CLI | `grok -p` | its limit message |
@@ -236,6 +236,7 @@ daily_requests = 1000           # or give Gemini your account's daily request li
 
 [agents.codex]
 reserve_percent = 20            # keep 20% for the morning (agents with usage; 0 = off)
+network = false                 # codex only: no network for its sandboxed shell commands (default: on)
 
 [agents.mine]                   # any other agent
 command = ["my-agent", "--yes", "{prompt}"]
@@ -272,7 +273,10 @@ Set `SLEEPYTOKEN_HOME=/some/folder` to move that whole folder instead, for examp
   - Antigravity CLI (`agy`) runs in its terminal sandbox, with `git push`, `gh`, `npm publish` and `cargo publish` denied.
   - Codex runs in its `workspace-write` sandbox, which limits where it can write, but with network access on
     (`sandbox_workspace_write.network_access=true`), so it can reach the internet for research and packages.
-    Nothing blocks a request it sends.
+    Nothing blocks a request it sends. `network = false` under `[agents.codex]` (or an agent with
+    `like = "codex"`) turns this off: Codex's sandboxed shell commands then have no network, so they cannot
+    fetch packages or read docs. A command your own Codex rules allow (`~/.codex/rules`) can still run outside
+    the sandbox, with network.
   - Copilot runs with all tools allowed and only `git push`, `gh`, `npm publish` and `cargo publish` denied.
   - Droid runs at `--auto medium`, its own middle level of what it may do without asking.
   - Gemini, Qwen, Cursor, Amp, Aider and the others (Grok, OpenCode, Goose, Crush) are started with no
@@ -290,8 +294,9 @@ Set `SLEEPYTOKEN_HOME=/some/folder` to move that whole folder instead, for examp
   GitHub issues other people can write. So Claude Code picks with no MCP servers and `Bash`, `Edit`, `Write`, `WebFetch` and
   `WebSearch` denied, Codex with its `read-only` sandbox (no network), and Gemini CLI and Qwen Code without
   their yolo mode, so their shell and file tools wait for an approval nobody is awake to give. Any other agent, and any agent given its own
-  `command` in the config, picks with the command it builds with, so with full access, and an MCP server you set up for Codex,
-  Gemini CLI or Qwen Code is still there when it picks.
+  `command` in the config (other than a copy of the built-in one), picks with the command it builds
+  with, so with full access, and an MCP server you set up for Codex, Gemini CLI or Qwen Code is still there when it
+  picks.
 - **Nothing is lost when the budget runs out.** Every task folder is a git repository (or a worktree
   branch of yours), and sleepytoken commits a checkpoint after every agent run, every 15 minutes
   during a long one, and as soon as Codex, Antigravity CLI or Gemini CLI (with `daily_requests`
