@@ -44,12 +44,19 @@ impl Question {
 const TITLE: &str = "# Questions for you";
 
 /// Reads `path`, or an empty list when the task left no questions.
+///
+/// A `QUESTIONS.md` without the title this feature writes is somebody else's file, in a folder
+/// a person pointed a task at, and it is left alone: only a file we recognise can stop a task.
 pub fn read(path: &Path) -> Result<Vec<Question>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text).map_err(|err| format!("{}: {err}", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(err) => Err(format!("{}: {err}", path.display())),
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
+    if !text.lines().any(|line| line.trim() == TITLE) {
+        return Ok(Vec::new());
     }
+    parse(&text).map_err(|err| format!("{}: {err}", path.display()))
 }
 
 pub fn parse(text: &str) -> Result<Vec<Question>, String> {
@@ -382,6 +389,18 @@ Answer: Leave it out, it already appears in the start line.
     fn a_missing_file_is_no_questions() {
         let dir = tempfile::tempdir().unwrap();
         assert!(read(&dir.path().join(FILE)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_we_did_not_write_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        // A person's own questions file, in a folder they pointed a `continue` task at.
+        std::fs::write(&path, "# My questions\n\n- Why is the sky blue?\n").unwrap();
+        assert!(read(&path).unwrap().is_empty());
+        // The file we write is read, and read strictly.
+        std::fs::write(&path, "# Questions for you\n\n## Q1: is it?\n").unwrap();
+        assert!(read(&path).is_err());
     }
 
     #[test]

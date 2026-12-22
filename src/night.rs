@@ -656,15 +656,30 @@ impl Running {
     fn take() -> Option<Running> {
         let dir = util::state_dir();
         let path = running_marker();
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::write(&path, std::process::id().to_string()).ok()?;
-        Some(Running(path))
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, std::process::id().to_string()));
+        match written {
+            Ok(()) => Some(Running(path)),
+            // Not fatal for the night, but it lifts the guard `post` relies on: say so.
+            Err(err) => {
+                ui::fail(&format!(
+                    "could not mark the night as running in {}: {err}",
+                    path.display()
+                ));
+                None
+            }
+        }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // A second night on the same folder may have taken the marker over: it is not ours to
+        // delete, and `post` must keep refusing while that one runs.
+        let mine = std::process::id().to_string();
+        if std::fs::read_to_string(&self.0).is_ok_and(|pid| pid.trim() == mine) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -765,6 +780,14 @@ fn save(night: &Path, tasks: &[Task]) {
     {
         ui::fail(&format!("failed to write tasks.json: {err}"));
     }
+}
+
+/// Whether any task in the list can still be claimed: one waiting on the user cannot, by anyone,
+/// so a night whose only work is waiting ends instead of polling until the wake time.
+fn any_takeable(tasks: &[Task]) -> bool {
+    tasks
+        .iter()
+        .any(|t| t.status == Status::Pending && t.waiting_on_user().is_none())
 }
 
 fn choose(tasks: &[Task], me: &str, ready_peers: &[&str]) -> Option<usize> {
@@ -952,8 +975,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                     .iter()
                     .enumerate()
                     .any(|(j, a)| j != i && !a.retired);
-                let waiting_on_peers =
-                    other_active && s.tasks.iter().any(|t| t.status == Status::Pending);
+                let waiting_on_peers = other_active && any_takeable(&s.tasks);
                 let busy = s.refilling
                     || s.tasks.iter().any(|t| t.status == Status::Running)
                     || waiting_on_peers;
@@ -1266,26 +1288,39 @@ mod tests {
     }
 
     #[test]
+    fn a_night_whose_only_work_waits_on_the_user_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = task_in(dir.path());
+        std::fs::write(
+            task.questions_path(),
+            "# Questions for you\n\n## Q1 (blocking): which zone?\n\nAnswer:\n",
+        )
+        .unwrap();
+        // Nobody, this worker included, can claim it, so a peer cannot be what we wait for.
+        assert!(!any_takeable(&[task]));
+    }
+
+    #[test]
     fn a_task_with_a_blocking_question_is_left_for_the_user() {
         let dir = tempfile::tempdir().unwrap();
         let task = task_in(dir.path());
         std::fs::write(
             task.questions_path(),
-            "## Q1 (blocking): which zone?\n\nContext: it names one.\n\nAnswer:\n",
+            "# Questions for you\n\n## Q1 (blocking): which zone?\n\nContext: it names one.\n\nAnswer:\n",
         )
         .unwrap();
         assert_eq!(choose(std::slice::from_ref(&task), "claude", &[]), None);
         // Answered, the same task is work again.
         std::fs::write(
             task.questions_path(),
-            "## Q1 (blocking): which zone?\n\nAnswer: its own\n",
+            "# Questions for you\n\n## Q1 (blocking): which zone?\n\nAnswer: its own\n",
         )
         .unwrap();
         assert_eq!(choose(std::slice::from_ref(&task), "claude", &[]), Some(0));
         // Not blocking, it never stopped the task.
         std::fs::write(
             task.questions_path(),
-            "## Q1 (not blocking): which zone?\n\nAnswer:\n",
+            "# Questions for you\n\n## Q1 (not blocking): which zone?\n\nAnswer:\n",
         )
         .unwrap();
         assert_eq!(choose(&[task], "claude", &[]), Some(0));

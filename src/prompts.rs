@@ -209,9 +209,13 @@ impl Brief<'_> {
         )
     }
 
-    /// What the user decided since the last run, when there is anything.
+    /// What the user decided since the last run, when there is anything and the feature is on.
     fn answers(&self) -> String {
+        if !self.handoff.questions {
+            return String::new();
+        }
         crate::questions::prompt_section(self.asked)
+            .replace(crate::questions::FILE, &self.state(crate::questions::FILE))
     }
 }
 
