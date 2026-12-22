@@ -27,6 +27,7 @@ pub struct Agent {
     pub sessions: Vec<SessionDir>,
     pub usage: UsageKind,
     pub reserve_percent: Option<f64>,
+    pub weekly_reserve_percent: Option<f64>,
     pub daily_requests: Option<u64>,
     pub path: Option<PathBuf>,
     /// The built-in agent this one is made from with `like` in the config, so it runs the same
@@ -324,6 +325,7 @@ pub fn with_disabled(cfg: &Config) -> Vec<Agent> {
                     sessions: Vec::new(),
                     usage: UsageKind::None,
                     reserve_percent: None,
+                    weekly_reserve_percent: None,
                     daily_requests: None,
                     path: None,
                     like: None,
@@ -367,6 +369,7 @@ fn make(b: &Builtin, name: &str, home: Option<&Home>) -> Agent {
             .collect(),
         usage: b.usage,
         reserve_percent: None,
+        weekly_reserve_percent: None,
         daily_requests: None,
         path: None,
         like: home.map(|h| h.base.to_string()),
@@ -632,6 +635,9 @@ fn apply(agent: &mut Agent, over: &AgentOverride) {
     }
     if let Some(reserve) = over.reserve_percent {
         agent.reserve_percent = (reserve > 0.0).then_some(reserve);
+    }
+    if let Some(reserve) = over.weekly_reserve_percent {
+        agent.weekly_reserve_percent = (reserve > 0.0).then_some(reserve);
     }
     if let Some(limit) = over.daily_requests {
         agent.daily_requests = (limit > 0).then_some(limit);
@@ -1045,7 +1051,9 @@ command = ["/bin/echo"]
         let dir = tmp.path().join("codex-b").to_string_lossy().into_owned();
         let cfg = account(
             "codex-b",
-            &format!("like = \"codex\"\nconfig_dir = '{dir}'\nreserve_percent = 30"),
+            &format!(
+                "like = \"codex\"\nconfig_dir = '{dir}'\nreserve_percent = 30\nweekly_reserve_percent = 15"
+            ),
         );
         let all = all(&cfg);
         let b = find(&all, "codex-b");
@@ -1056,6 +1064,7 @@ command = ["/bin/echo"]
         assert_eq!(b.sessions[0].exts, ["jsonl", "zst"]);
         // The other settings of the entry still apply.
         assert_eq!(b.reserve_percent, Some(30.0));
+        assert_eq!(b.weekly_reserve_percent, Some(15.0));
     }
 
     #[test]

@@ -573,6 +573,12 @@ pub fn usage_line(agent: &crate::agents::Agent, usage: &Usage) -> String {
             crate::util::set_percent(reserve)
         )));
     }
+    if let Some(reserve) = agent.weekly_reserve_percent.filter(|r| *r > 0.0) {
+        s.push_str(&crate::ui::dim(&format!(
+            " · weekly reserve {}%",
+            crate::util::set_percent(reserve)
+        )));
+    }
     s
 }
 
@@ -592,6 +598,7 @@ mod tests {
             limit_patterns: vec![],
             sessions: vec![],
             reserve_percent: Some(25.0),
+            weekly_reserve_percent: None,
             daily_requests: None,
         };
         let blocked = Usage {
@@ -612,6 +619,9 @@ mod tests {
 
         agent.reserve_percent = Some(0.0);
         assert!(!usage_line(&agent, &unavailable).contains("reserve"));
+
+        agent.weekly_reserve_percent = Some(30.0);
+        assert!(usage_line(&agent, &unavailable).contains("weekly reserve 30%"));
     }
 
     #[test]
@@ -626,6 +636,7 @@ mod tests {
             limit_patterns: vec![],
             sessions: vec![],
             reserve_percent: None,
+            weekly_reserve_percent: None,
             daily_requests: None,
         };
         let later = Local::now() + chrono::Duration::days(3);
@@ -655,6 +666,7 @@ mod tests {
             limit_patterns: vec![],
             sessions: vec![],
             reserve_percent: None,
+            weekly_reserve_percent: None,
             daily_requests: None,
         };
         let weekly_only = Usage {
@@ -1069,6 +1081,7 @@ mod tests {
             }],
             usage: UsageKind::Gemini,
             reserve_percent: None,
+            weekly_reserve_percent: None,
             daily_requests: daily,
             path: None,
             like: None,

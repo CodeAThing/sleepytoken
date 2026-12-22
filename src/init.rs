@@ -528,6 +528,9 @@ fn format_show_with(
             if let Some(r) = over.reserve_percent {
                 notes.push(format!("reserve {r}%"));
             }
+            if let Some(r) = over.weekly_reserve_percent {
+                notes.push(format!("weekly reserve {r}%"));
+            }
             // A command that cannot be found never runs, so mark it like a missing folder
             // (#321): `agents::all` already leaves such an agent's `path` empty.
             let mut command_not_found = None;
@@ -584,13 +587,18 @@ fn format_show_with(
             // A reserve needs a percent left, which only Codex, `agy` and Gemini with
             // `daily_requests` report (#317): say so instead of showing it as set. A disabled
             // or unknown agent already says why it does nothing, so it gets no second note.
+            // Only Codex and `agy` report a weekly number.
+            let agent = agents.iter().find(|a| &a.name == name);
+            let weekly_known =
+                agent.is_some_and(|a| matches!(a.usage, UsageKind::Codex | UsageKind::Agy));
+            let runs = !ignored && over.enabled != Some(false);
             let reserve_unused = over.reserve_percent.is_some_and(|r| r > 0.0)
-                && !ignored
-                && over.enabled != Some(false)
-                && !agents.iter().find(|a| &a.name == name).is_some_and(|a| {
-                    matches!(a.usage, UsageKind::Codex | UsageKind::Agy)
-                        || (a.usage == UsageKind::Gemini && a.daily_requests.is_some())
-                });
+                && runs
+                && !weekly_known
+                && !agent
+                    .is_some_and(|a| a.usage == UsageKind::Gemini && a.daily_requests.is_some());
+            let weekly_unused =
+                over.weekly_reserve_percent.is_some_and(|r| r > 0.0) && runs && !weekly_known;
             let mut shown = Vec::new();
             if !notes.is_empty() {
                 shown.push(ui::dim(&notes.join(" · ")));
@@ -598,6 +606,11 @@ fn format_show_with(
             if reserve_unused {
                 shown.push(ui::amber(&format!(
                     "(not used: {name} reports no percent left)"
+                )));
+            }
+            if weekly_unused {
+                shown.push(ui::amber(&format!(
+                    "(weekly reserve not used: {name} reports no weekly number)"
                 )));
             }
             if let Some(dir) = agents::missing_config_dir(name, over) {
@@ -1145,6 +1158,38 @@ daily_requests = 1000
         assert!(line("codex").ends_with("reserve 20%"), "{out}");
         assert!(line("agy").ends_with("reserve 20%"), "{out}");
         assert!(line("gemini").ends_with("reserve 20%"), "{out}");
+    }
+
+    #[test]
+    fn format_show_marks_a_weekly_reserve_on_an_agent_with_no_weekly_number() {
+        let cfg: Config = toml::from_str(
+            r#"
+[agents.codex]
+reserve_percent = 20
+weekly_reserve_percent = 30
+[agents.gemini]
+weekly_reserve_percent = 30
+daily_requests = 1000
+"#,
+        )
+        .unwrap();
+        let out = ui::strip_ansi(&show(&cfg, None).unwrap());
+        let line = |name: &str| {
+            out.lines()
+                .find(|l| l.trim_start().starts_with(&format!("{name} ")))
+                .unwrap_or_else(|| panic!("no {name} line in {out}"))
+                .to_string()
+        };
+        assert!(
+            line("codex").ends_with("reserve 20% · weekly reserve 30%"),
+            "{out}"
+        );
+        assert!(
+            line("gemini").ends_with(
+                "weekly reserve 30% (weekly reserve not used: gemini reports no weekly number)"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

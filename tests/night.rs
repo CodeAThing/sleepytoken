@@ -666,6 +666,92 @@ reserve_percent = 20
     assert!(events.contains("reserve 20%"), "{events}");
 }
 
+#[cfg(unix)]
+#[test]
+fn weekly_reserve_reached_during_a_run_stops_before_the_next_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let notes = root.join("notes");
+    let sessions = root.join("codex-sessions");
+    let out_dir = root.join("nights");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(root.join("norepos")).unwrap();
+    let future = chrono::Local::now().timestamp() + 3600;
+    let limits = |week_used: u32| {
+        format!(
+            r#"{{"rate_limits":{{"primary":{{"used_percent":5,"resets_at":{future}}},"secondary":{{"used_percent":{week_used},"resets_at":{future}}}}}}}"#
+        )
+    };
+    let rollout = sessions.join("rollout.jsonl");
+    std::fs::write(&rollout, limits(50)).unwrap();
+    let runs = root.join("codex-runs");
+    let codex_script = root.join("fake-codex.sh");
+    std::fs::write(
+        &codex_script,
+        format!(
+            "#!/bin/sh\necho run >> '{}'\necho '{}' > '{}'\n",
+            runs.display(),
+            limits(90),
+            rollout.display()
+        ),
+    )
+    .unwrap();
+    let config = root.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"[sources]
+only = ["markdown"]
+markdown = [{notes}]
+repos = [{norepos}]
+[agents.codex]
+command = {cmd}
+sessions = [{sessions}]
+weekly_reserve_percent = 20
+"#,
+            notes = toml_str(&notes),
+            norepos = toml_str(&root.join("norepos")),
+            cmd = agent_cmd(&codex_script),
+            sessions = toml_str(&sessions),
+        ),
+    )
+    .unwrap();
+    let out = sleepytoken(root, &config)
+        .args([
+            "run",
+            "tiny weekly reserve test",
+            "--for",
+            "1m",
+            "--agents",
+            "codex",
+            "--out",
+        ])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n", "{stdout}");
+    let night = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let events = std::fs::read_to_string(night.join("events.jsonl")).unwrap();
+    assert!(
+        events.contains("at 10% of the week left (weekly reserve 20%)"),
+        "{events}"
+    );
+    let report = std::fs::read_to_string(night.join("REPORT.md")).unwrap();
+    assert!(report.contains("kept its weekly reserve"), "{report}");
+}
+
 #[test]
 fn start_line_omits_reserve_when_no_agent_supports_it() {
     let (_tmp, root, config) = setup();

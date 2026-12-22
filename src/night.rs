@@ -43,6 +43,8 @@ pub struct AgentState {
     pub limits: u32,
     pub failures_in_row: u32,
     pub retired: bool,
+    /// Retired by the weekly reserve, so the report names that one.
+    pub weekly_reserved: bool,
     pub worked: chrono::Duration,
 }
 
@@ -105,10 +107,35 @@ fn supports_reserve(agent: &Agent) -> bool {
         || (agent.usage == UsageKind::Gemini && agent.daily_requests.is_some())
 }
 
-fn reserve_hit(agent: &Agent, usage: &Usage) -> Option<(f64, f64)> {
-    let reserve = agent.reserve_percent.filter(|r| *r > 0.0)?;
-    let left = usage.left_percent.or(usage.weekly_left_percent)?;
-    (left <= reserve).then_some((left, reserve))
+/// The reserve that holds the agent back: the percent left, the reserve, and whether it is the
+/// weekly one. When both hit, `reserve_percent` is named.
+fn reserve_hit(agent: &Agent, usage: &Usage) -> Option<(f64, f64, bool)> {
+    let hit = |reserve: Option<f64>, left: Option<f64>, weekly: bool| {
+        let reserve = reserve.filter(|r| *r > 0.0)?;
+        let left = left?;
+        (left <= reserve).then_some((left, reserve, weekly))
+    };
+    hit(
+        agent.reserve_percent,
+        usage.left_percent.or(usage.weekly_left_percent),
+        false,
+    )
+    .or_else(|| {
+        hit(
+            agent.weekly_reserve_percent,
+            usage.weekly_left_percent,
+            true,
+        )
+    })
+}
+
+fn reserve_idle((left, reserve, weekly): (f64, f64, bool)) -> String {
+    let reserve = util::set_percent(reserve);
+    if weekly {
+        format!("at {left:.0}% of the week left (weekly reserve {reserve}%), keeping the rest")
+    } else {
+        format!("at {left:.0}% left (reserve {reserve}%), keeping the rest for morning")
+    }
 }
 
 pub use crate::tasks::{queue_path, take_queue};
@@ -322,7 +349,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
                 agent.reserve_percent = (r > 0.0).then_some(r);
             }
             let usage = usage::read(&agent);
-            let reserved = reserve_hit(&agent, &usage).is_some();
+            let hit = reserve_hit(&agent, &usage);
             AgentState {
                 blocked_until: usage.blocked_until.filter(|u| *u > start),
                 agent,
@@ -330,23 +357,16 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
                 runs: 0,
                 limits: 0,
                 failures_in_row: 0,
-                retired: reserved,
+                retired: hit.is_some(),
+                weekly_reserved: hit.is_some_and(|(_, _, weekly)| weekly),
                 worked: chrono::Duration::zero(),
             }
         })
         .collect();
     for s in &states {
         log.emit("agent", &s.agent.name, "", &usage_line(&s.agent, &s.usage));
-        if let Some((left, reserve)) = reserve_hit(&s.agent, &s.usage) {
-            log.emit(
-                "idle",
-                &s.agent.name,
-                "",
-                &format!(
-                    "at {left:.0}% left (reserve {}%), keeping the rest for morning",
-                    util::set_percent(reserve)
-                ),
-            );
+        if let Some(hit) = reserve_hit(&s.agent, &s.usage) {
+            log.emit("idle", &s.agent.name, "", &reserve_idle(hit));
         }
     }
     let _awake = awake.unwrap_or_else(Awake::new);
@@ -757,19 +777,16 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         if retired {
             break;
         }
-        if agent.reserve_percent.is_some() && agent.usage != crate::agents::UsageKind::None {
+        if (agent.reserve_percent.is_some() || agent.weekly_reserve_percent.is_some())
+            && agent.usage != crate::agents::UsageKind::None
+        {
             let current = usage::read(&agent);
-            if let Some((left, reserve)) = reserve_hit(&agent, &current) {
-                lock().agents[i].retired = true;
-                log.emit(
-                    "idle",
-                    me,
-                    "",
-                    &format!(
-                        "at {left:.0}% left (reserve {}%), keeping the rest for morning",
-                        util::set_percent(reserve)
-                    ),
-                );
+            if let Some(hit) = reserve_hit(&agent, &current) {
+                let mut s = lock();
+                s.agents[i].retired = true;
+                s.agents[i].weekly_reserved = hit.2;
+                drop(s);
+                log.emit("idle", me, "", &reserve_idle(hit));
                 break;
             }
         }
@@ -954,19 +971,23 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         let mut last_save = std::time::Instant::now();
         let mut last_check = std::time::Instant::now();
         let mut low_saved = false;
+        let mut weekly_stop = None;
         let mut tick = || -> TickAction {
             let mut low_reason = None;
             let mut stop_for_reserve = false;
             if live_usage && last_check.elapsed() >= Duration::from_secs(60) {
                 last_check = std::time::Instant::now();
                 let current = usage::read(&agent);
-                if let Some((left, reserve)) = reserve_hit(&agent, &current) {
+                if let Some((left, reserve, weekly)) = reserve_hit(&agent, &current) {
                     low_saved = true;
                     stop_for_reserve = true;
-                    low_reason = Some(format!(
-                        "{left:.0}% left, reserve {}%",
-                        util::set_percent(reserve)
-                    ));
+                    weekly_stop = weekly.then_some(reserve);
+                    let shown = util::set_percent(reserve);
+                    low_reason = Some(if weekly {
+                        format!("{left:.0}% of the week left, weekly reserve {shown}%")
+                    } else {
+                        format!("{left:.0}% left, reserve {shown}%")
+                    });
                 } else if !low_saved
                     && let Some(left) = current.min_left_percent()
                     && left <= opts.save_at
@@ -1017,6 +1038,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         let stop_reason = match &outcome {
             Outcome::Ok => None,
             Outcome::Limit(_) => Some("it hit its usage limit"),
+            Outcome::Reserved if weekly_stop.is_some() => Some("it reached its weekly reserve"),
             Outcome::Reserved => Some("it reached its morning budget reserve"),
             Outcome::Timeout(at) if *at >= sched.wake => Some("the night ended at your wake time"),
             Outcome::Timeout(_) if runner::stopped() => Some("you stopped the night"),
@@ -1073,13 +1095,20 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
             Outcome::Reserved => {
                 st.failures_in_row = 0;
                 st.retired = true;
+                st.weekly_reserved = weekly_stop.is_some();
+                let reached = match weekly_stop {
+                    Some(r) => format!("{}% weekly reserve", util::set_percent(r)),
+                    None => format!(
+                        "{}% morning reserve",
+                        util::set_percent(agent.reserve_percent.unwrap_or(0.0))
+                    ),
+                };
                 log.emit(
                     "idle",
                     me,
                     &task.slug,
                     &format!(
-                        "reached its {}% morning reserve · {} goes back in the queue",
-                        util::set_percent(agent.reserve_percent.unwrap_or(0.0)),
+                        "reached its {reached} · {} goes back in the queue",
                         task.slug
                     ),
                 );
@@ -1271,6 +1300,7 @@ mod tests {
             sessions: vec![],
             usage: crate::agents::UsageKind::Codex,
             reserve_percent: Some(20.0),
+            weekly_reserve_percent: None,
             daily_requests: None,
             path: None,
             like: None,
@@ -1295,11 +1325,36 @@ mod tests {
         };
         let unknown = Usage::default();
         assert_eq!(reserve_hit(&agent, &high), None);
-        assert_eq!(reserve_hit(&agent, &low), Some((20.0, 20.0)));
-        assert_eq!(reserve_hit(&agent, &weekly_low), Some((10.0, 20.0)));
+        assert_eq!(reserve_hit(&agent, &low), Some((20.0, 20.0, false)));
+        assert_eq!(reserve_hit(&agent, &weekly_low), Some((10.0, 20.0, false)));
         assert_eq!(reserve_hit(&agent, &both), None);
         assert_eq!(reserve_hit(&agent, &unknown), None);
         agent.reserve_percent = None;
         assert_eq!(reserve_hit(&agent, &low), None);
+
+        let week = Usage {
+            left_percent: Some(80.0),
+            weekly_left_percent: Some(10.0),
+            ..Default::default()
+        };
+        assert_eq!(reserve_hit(&agent, &week), None);
+        agent.weekly_reserve_percent = Some(20.0);
+        let hit = reserve_hit(&agent, &week).unwrap();
+        assert_eq!(hit, (10.0, 20.0, true));
+        assert_eq!(
+            reserve_idle(hit),
+            "at 10% of the week left (weekly reserve 20%), keeping the rest"
+        );
+        assert_eq!(reserve_hit(&agent, &high), None);
+        // Both set: either one holds the agent back.
+        agent.reserve_percent = Some(20.0);
+        assert_eq!(reserve_hit(&agent, &week), Some((10.0, 20.0, true)));
+        assert_eq!(reserve_hit(&agent, &low), Some((20.0, 20.0, false)));
+        assert_eq!(
+            reserve_idle((20.0, 20.0, false)),
+            "at 20% left (reserve 20%), keeping the rest for morning"
+        );
+        agent.weekly_reserve_percent = Some(0.0);
+        assert_eq!(reserve_hit(&agent, &week), None);
     }
 }

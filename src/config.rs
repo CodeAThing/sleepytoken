@@ -41,6 +41,7 @@ pub struct AgentOverride {
     pub limit_patterns: Option<Vec<String>>,
     pub sessions: Option<Vec<String>>,
     pub reserve_percent: Option<f64>,
+    pub weekly_reserve_percent: Option<f64>,
     pub daily_requests: Option<u64>,
     /// Another account of a built-in agent: the entry runs that agent's own command, limit
     /// patterns and usage reading. Needs `config_dir`.
@@ -51,8 +52,9 @@ pub struct AgentOverride {
 }
 
 impl Config {
-    /// Every `[agents.<name>] reserve_percent` must be a percent, like `--reserve`. Above 100
-    /// the agent is always held back for the morning, so it never runs at night.
+    /// Every `[agents.<name>] reserve_percent` and `weekly_reserve_percent` must be a percent,
+    /// like `--reserve`. Above 100 the agent is always held back for the morning, so it never
+    /// runs at night.
     pub fn check_reserves(&self) -> Result<()> {
         // save_at_percent is a percent too: above 100 every agent that reports its budget
         // is stopped at once.
@@ -62,12 +64,15 @@ impl Config {
             anyhow::bail!("save_at_percent must be between 0 and 100 (got {p})");
         }
         for (name, over) in &self.agents {
-            if let Some(r) = over.reserve_percent
-                && !(0.0..=100.0).contains(&r)
-            {
-                anyhow::bail!(
-                    "[agents.{name}] reserve_percent must be between 0 and 100 (got {r})"
-                );
+            for (key, value) in [
+                ("reserve_percent", over.reserve_percent),
+                ("weekly_reserve_percent", over.weekly_reserve_percent),
+            ] {
+                if let Some(r) = value
+                    && !(0.0..=100.0).contains(&r)
+                {
+                    anyhow::bail!("[agents.{name}] {key} must be between 0 and 100 (got {r})");
+                }
             }
         }
         Ok(())
@@ -201,6 +206,18 @@ mod tests {
         assert_eq!(
             cfg.check_reserves().unwrap_err().to_string(),
             "[agents.codex] reserve_percent must be between 0 and 100 (got 101)"
+        );
+        for (value, ok) in [("0", true), ("100", true), ("101", false), ("-1", false)] {
+            let cfg: Config = toml::from_str(&format!(
+                "[agents.codex]\nweekly_reserve_percent = {value}\n"
+            ))
+            .unwrap();
+            assert_eq!(cfg.check_reserves().is_ok(), ok, "weekly {value}");
+        }
+        let cfg: Config = toml::from_str("[agents.codex]\nweekly_reserve_percent = 101\n").unwrap();
+        assert_eq!(
+            cfg.check_reserves().unwrap_err().to_string(),
+            "[agents.codex] weekly_reserve_percent must be between 0 and 100 (got 101)"
         );
     }
     use super::*;

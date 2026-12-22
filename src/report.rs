@@ -173,6 +173,8 @@ fn agent_end_state(a: &AgentState, end: DateTime<Local>) -> String {
     if a.retired {
         if a.failures_in_row >= 3 {
             "stopped after failures".to_string()
+        } else if a.weekly_reserved {
+            "kept its weekly reserve".to_string()
         } else {
             "kept its morning reserve".to_string()
         }
@@ -405,6 +407,7 @@ mod tests {
                 sessions: vec![],
                 usage: crate::agents::UsageKind::None,
                 reserve_percent: None,
+                weekly_reserve_percent: None,
                 daily_requests: None,
                 path: None,
                 like: None,
@@ -416,6 +419,7 @@ mod tests {
             limits,
             failures_in_row: 0,
             retired: false,
+            weekly_reserved: false,
             worked: chrono::Duration::zero(),
         }
     }
@@ -575,6 +579,7 @@ mod tests {
                 "kept its morning reserve",
             ),
             ("failed", 3, 3, "stopped after failures"),
+            ("reserved-by-week", 0, 0, "kept its weekly reserve"),
         ];
         let agents: Vec<_> = cases
             .iter()
@@ -582,6 +587,7 @@ mod tests {
                 let mut state = agent_state(name, *runs, 0);
                 state.failures_in_row = *failures;
                 state.retired = true;
+                state.weekly_reserved = *name == "reserved-by-week";
                 state
             })
             .collect();
