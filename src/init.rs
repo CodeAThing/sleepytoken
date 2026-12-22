@@ -560,6 +560,9 @@ fn format_show_with(
             if let Some(dir) = &over.config_dir {
                 notes.push(format!("config_dir {dir}"));
             }
+            if over.sandbox == Some(true) {
+                notes.push("sandbox on".to_string());
+            }
             let mut invalid_patterns = Vec::new();
             let mut empty_pattern = false;
             if let Some(patterns) = &over.limit_patterns
@@ -1335,6 +1338,22 @@ limit_patterns = ["", "out of tokens"]
         let missing_s = tmp.path().join("missing").to_string_lossy().into_owned();
         let kept = existing_note_dirs(&[notes_s.as_str(), alias_s.as_str(), missing_s.as_str()]);
         assert_eq!(kept, vec![notes_s]);
+    }
+
+    #[test]
+    fn config_shows_sandbox_on_and_names_a_sandbox_that_does_nothing() {
+        let cfg: Config = toml::from_str("[agents.claude]\nsandbox = true\n").unwrap();
+        let shown = ui::strip_ansi(&show(&cfg, None).unwrap());
+        assert!(shown.contains("sandbox on"), "{shown}");
+        let cfg: Config = toml::from_str("[agents.claude]\nsandbox = false\n").unwrap();
+        let shown = ui::strip_ansi(&show(&cfg, None).unwrap());
+        assert!(!shown.contains("sandbox on"), "{shown}");
+        let cfg: Config = toml::from_str("[agents.codex]\nsandbox = true\n").unwrap();
+        let err = show(&cfg, None).unwrap_err().to_string();
+        assert!(
+            err.starts_with("[agents.codex] sandbox works only"),
+            "{err}"
+        );
     }
 
     #[test]

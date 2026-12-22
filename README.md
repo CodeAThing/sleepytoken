@@ -122,7 +122,7 @@ Every agent installed on your `PATH` takes part. Each one runs headless, in the 
 
 | Agent | Runs as | Knows its budget from |
 | --- | --- | --- |
-| Claude Code | `claude -p`, edits accepted, `Bash` allowed with `git push`, `gh`, `npm publish` and `cargo publish` blocked | its session logs: limit messages and reset time |
+| Claude Code | `claude -p`, edits accepted, `Bash` allowed with `git push`, `gh`, `npm publish` and `cargo publish` blocked (`sandbox = true` adds its sandbox) | its session logs: limit messages and reset time |
 | Codex | `codex exec --sandbox workspace-write`, network access on | its session files: 5-hour and weekly windows, used percent and reset time |
 | Gemini CLI | `gemini --approval-mode yolo`, nothing blocked | its quota message; with `daily_requests` set, an estimate from the replies in its session files over the last 24 hours (it stores no quota itself) |
 | Antigravity CLI (`agy`) | `agy -p --mode accept-edits --sandbox`, `proceed-in-sandbox`, `git push`, `gh` and publishing denied | `agy usage --json`: 5-hour and weekly windows, remaining percent and reset time |
@@ -234,6 +234,9 @@ repos = ["~/code"]              # where your repositories are
 enabled = false                 # skip an agent
 daily_requests = 1000           # or give Gemini your account's daily request limit, so `status` can show what is left
 
+[agents.claude]
+sandbox = true                  # claude only: Claude Code's sandbox, most files outside the task folder blocked (default: off)
+
 [agents.codex]
 reserve_percent = 20            # keep 20% for the morning (agents with usage; 0 = off)
 
@@ -269,6 +272,21 @@ Set `SLEEPYTOKEN_HOME=/some/folder` to move that whole folder instead, for examp
   - Claude Code runs with `Bash` allowed and only `git push`, `gh`, `npm publish` and `cargo publish` blocked.
     `pnpm publish`, `yarn publish` or a `curl` POST are not blocked. The blocks match how a command
     starts, so `git -C . push` or `sh -c 'git push'` gets past them.
+    `sandbox = true` under `[agents.claude]` (or an agent with `like = "claude"`) runs shell commands in Claude
+    Code's own [sandbox](https://code.claude.com/docs/en/sandboxing.md), also when it picks. They and its file tools
+    then cannot reach most of your files outside the task folder.
+    - It is not a full boundary. Shell commands can read system files and, in a fix, write the main repository's
+      `.git`. WebFetch, WebSearch, hooks, MCP servers and your `sandbox.excludedCommands` run outside the sandbox.
+      Folders your own Claude Code settings open stay open.
+    - What it costs: tasks that need another of your folders fail, and so do builds and tests that need tools or
+      caches in your home folder (`~/.cargo`, `~/.nvm`, `~/.npm`), until you open those for shell commands with
+      `sandbox.filesystem.allowRead` and `allowWrite`. Package installs need their hosts in
+      `sandbox.network.allowedDomains`, and listening on a local port on macOS needs
+      `sandbox.network.allowLocalBinding`. Set these in `~/.claude/settings.json` (for a second account, in the
+      `settings.json` of its `config_dir`). The agent's signed commits fail, since `~/.ssh` and `~/.gnupg` are
+      hidden; sleepytoken's checkpoints do not.
+    - It needs Claude Code 2.1.314 or later (an older one may run without the file-tool blocks), and `bubblewrap`
+      and `socat` on Linux. Where the sandbox cannot start, as on native Windows, Claude Code refuses to run.
   - Antigravity CLI (`agy`) runs in its terminal sandbox, with `git push`, `gh`, `npm publish` and `cargo publish` denied.
   - Codex runs in its `workspace-write` sandbox, which limits where it can write, but with network access on
     (`sandbox_workspace_write.network_access=true`), so it can reach the internet for research and packages.
