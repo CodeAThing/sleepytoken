@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, Local, NaiveTime, TimeZone};
+use chrono::{DateTime, Duration, Local, NaiveTime, TimeZone, Timelike};
 
 use crate::util;
 
@@ -18,11 +18,15 @@ pub fn wake_at(text: &str, now: DateTime<Local>) -> Result<DateTime<Local>> {
 
 /// The next `HH:MM` after `now`. `what` names the time in errors, so a bad
 /// `--at` says start time and a bad `--until` says wake time (#165).
-fn next_at(text: &str, now: DateTime<Local>, what: &str) -> Result<DateTime<Local>> {
+fn next_at<Tz: TimeZone>(text: &str, now: DateTime<Tz>, what: &str) -> Result<DateTime<Tz>>
+where
+    Tz::Offset: Copy,
+{
     let time = NaiveTime::parse_from_str(text.trim(), "%H:%M")
         .with_context(|| format!("{what} time {text:?} is not HH:MM"))?;
+    let tz = now.timezone();
     let today = now.date_naive();
-    let scheduled = Local.from_local_datetime(&today.and_time(time));
+    let scheduled = tz.from_local_datetime(&today.and_time(time));
     if let Some(wake) = scheduled
         .earliest()
         .filter(|wake| *wake > now)
@@ -36,10 +40,24 @@ fn next_at(text: &str, now: DateTime<Local>, what: &str) -> Result<DateTime<Loca
     let tomorrow = today
         .succ_opt()
         .with_context(|| format!("{what} date is out of range"))?;
-    Local
-        .from_local_datetime(&tomorrow.and_time(time))
+    tz.from_local_datetime(&tomorrow.and_time(time))
         .earliest()
         .with_context(|| format!("that {what} time does not exist tomorrow"))
+}
+
+/// Resolves `--at HH:MM` in `now`'s timezone: if the wall-clock hour and minute
+/// match `now` (e.g. `14:20` at `14:20:30`), it means `now`, even across 23h/25h
+/// DST transition days or fall-back ambiguous hours.
+fn resolve_start_at<Tz: TimeZone>(text: &str, now: DateTime<Tz>) -> Result<DateTime<Tz>>
+where
+    Tz::Offset: Copy,
+{
+    let time = NaiveTime::parse_from_str(text.trim(), "%H:%M")
+        .with_context(|| format!("start time {text:?} is not HH:MM"))?;
+    if time.hour() == now.hour() && time.minute() == now.minute() {
+        return Ok(now);
+    }
+    next_at(text, now, "start")
 }
 
 impl Schedule {
@@ -58,16 +76,7 @@ impl Schedule {
             .ok()
             .and_then(Duration::try_minutes)
             .context("--run-minutes is too large")?;
-        let start_at = at.map(|t| next_at(t, now, "start")).transpose()?;
-        // `--at` with the minute it is now (14:20 at 14:20:30) means now, not this time tomorrow.
-        let start_at = start_at.map(|s| {
-            let today = s - Duration::days(1);
-            if today <= now && now - today < Duration::minutes(1) {
-                now
-            } else {
-                s
-            }
-        });
+        let start_at = at.map(|t| resolve_start_at(t, now)).transpose()?;
         let anchor = start_at.unwrap_or(now);
         anchor
             .checked_add_signed(run_dur)
@@ -317,5 +326,26 @@ mod tests {
         let line = sched.summary_line(before_boundary + Duration::milliseconds(5), 6, None);
         assert!(line.contains("17:41 → 19:41 (2h 0m)"), "{line}");
         assert_eq!(sched.wake, before_boundary + Duration::hours(2));
+    }
+
+    #[test]
+    fn resolve_start_at_handles_dst_transition_days_and_ambiguous_hour() {
+        use chrono_tz::America::New_York;
+
+        // Spring-forward (23h day): 22:30 at 22:30:25 must resolve to now, not tomorrow.
+        let spring_now = New_York.with_ymd_and_hms(2026, 3, 7, 22, 30, 25).unwrap();
+        assert_eq!(resolve_start_at("22:30", spring_now).unwrap(), spring_now);
+
+        // Fall-back (25h day): 21:30 at 22:30:25 is 1 hour in the past, not now.
+        let fall_now = New_York.with_ymd_and_hms(2026, 10, 31, 22, 30, 25).unwrap();
+        let fall_expected = New_York.with_ymd_and_hms(2026, 11, 1, 21, 30, 0).unwrap();
+        assert_eq!(resolve_start_at("21:30", fall_now).unwrap(), fall_expected);
+
+        // Fall-back ambiguous hour: 01:30 at the first 01:30:25 must resolve to now.
+        let ambig_now = New_York
+            .with_ymd_and_hms(2026, 11, 1, 1, 30, 25)
+            .earliest()
+            .unwrap();
+        assert_eq!(resolve_start_at("01:30", ambig_now).unwrap(), ambig_now);
     }
 }
