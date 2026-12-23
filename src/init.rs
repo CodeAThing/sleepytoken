@@ -218,6 +218,26 @@ pub fn default_config_path(explicit: Option<&Path>) -> PathBuf {
     }
 }
 
+fn resolve_symlink_target(path: &Path) -> Result<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Ok(real);
+    }
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(cur);
+        }
+        let to = std::fs::read_link(&cur)
+            .with_context(|| format!("reading link {}", cur.display()))?;
+        cur = if to.is_absolute() {
+            to
+        } else {
+            cur.parent().unwrap_or_else(|| Path::new(".")).join(to)
+        };
+    }
+    bail!("too many levels of symbolic links at {}", path.display())
+}
+
 fn write_config_file(path: &Path, rendered: &str, force: bool) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -249,14 +269,7 @@ fn write_config_file(path: &Path, rendered: &str, force: bool) -> Result<()> {
     // file it points to and leave the link alone.
     let linked;
     let path = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        linked = match std::fs::canonicalize(path) {
-            Ok(real) => real,
-            Err(_) => {
-                let to = std::fs::read_link(path)
-                    .with_context(|| format!("reading link {}", path.display()))?;
-                path.parent().unwrap_or_else(|| Path::new(".")).join(to)
-            }
-        };
+        linked = resolve_symlink_target(path)?;
         linked.as_path()
     } else {
         path
@@ -265,6 +278,8 @@ fn write_config_file(path: &Path, rendered: &str, force: bool) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating {}", parent.display()))?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
         ".sleepytoken-config-{}-{seq}.tmp",
@@ -294,7 +309,7 @@ fn write_config_file(path: &Path, rendered: &str, force: bool) -> Result<()> {
 }
 
 pub fn run_init(path: &Path, yes: bool, force: bool) -> Result<()> {
-    if path.exists() && !force {
+    if std::fs::symlink_metadata(path).is_ok() && !force {
         bail!(
             "config already exists at {} (pass --force to overwrite)",
             util::tilde(path)
@@ -1438,5 +1453,32 @@ limit_patterns = ["", "out of tokens"]
         assert!(shown.contains("(disabled, not used)"), "{shown}");
         assert!(shown.contains("(agent disabled)"), "{shown}");
         assert!(!shown.contains("unknown"), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_write_follows_broken_symlink_chains_and_creates_missing_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Broken symlink into a missing parent directory.
+        let nested_target = tmp.path().join("dotfiles/sub/config.toml");
+        let link1 = tmp.path().join("config1.toml");
+        std::os::unix::fs::symlink(&nested_target, &link1).unwrap();
+        // Without --force, run_init rejects the dangling symlink upfront.
+        assert!(run_init(&link1, true, false).is_err());
+        write_config_file(&link1, "ok = 1\n", true).unwrap();
+        assert!(std::fs::symlink_metadata(&link1).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&nested_target).unwrap(), "ok = 1\n");
+
+        // 2. Broken symlink chain: config2.toml -> mid.toml -> real.toml.
+        let real = tmp.path().join("real.toml");
+        let mid = tmp.path().join("mid.toml");
+        let link2 = tmp.path().join("config2.toml");
+        std::os::unix::fs::symlink(&real, &mid).unwrap();
+        std::os::unix::fs::symlink(&mid, &link2).unwrap();
+        write_config_file(&link2, "ok = 2\n", true).unwrap();
+        assert!(std::fs::symlink_metadata(&link2).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&mid).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "ok = 2\n");
     }
 }
