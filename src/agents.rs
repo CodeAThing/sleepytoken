@@ -493,6 +493,9 @@ fn same_folder_key(dir: &str) -> String {
                 other => lexical.push(other),
             }
         }
+        if let Ok(real) = std::fs::canonicalize(&lexical) {
+            return real;
+        }
         let mut head = lexical.clone();
         let mut found = None;
         while let Some(name) = head.file_name().map(|n| n.to_owned()) {
@@ -1458,5 +1461,21 @@ command = ["/bin/echo"]
             assert_eq!(work.env[0].1, dir);
             assert_eq!(work.sessions[0].dir, format!("{dir}/projects"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_folder_key_resolves_symlink_after_lexical_parent_folding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let via_dotdot = link.join("nonexistent").join("..");
+        assert_eq!(
+            same_folder_key(&real.to_string_lossy()),
+            same_folder_key(&via_dotdot.to_string_lossy())
+        );
     }
 }
