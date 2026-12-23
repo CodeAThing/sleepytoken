@@ -806,6 +806,9 @@ impl Agent {
     }
 
     pub fn argv(&self, prompt: &str) -> Vec<String> {
+        if self.command.is_empty() {
+            return Vec::new();
+        }
         let mut out: Vec<String> = self
             .command
             .iter()
@@ -1896,5 +1899,13 @@ stop = "go"
             );
         }
         assert!(find(&agents, "codex").stop.is_none());
+    }
+
+    #[test]
+    fn empty_command_returns_empty_argv_instead_of_prompt_as_binary() {
+        let mut agent = find(&all(&Config::default()), "claude").clone();
+        agent.command.clear();
+        agent.path = None;
+        assert!(agent.argv("true").is_empty());
     }
 }
