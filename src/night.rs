@@ -686,21 +686,30 @@ fn pick(
             if picks.is_empty() {
                 Err(Outcome::Failed("the reply had no JSON list".into()))
             } else {
-                let mut fresh: Vec<tasks::Pick> = Vec::new();
-                for p in picks {
-                    let dup = taken
-                        .iter()
-                        .any(|t| t.title.eq_ignore_ascii_case(&util::cut(&p.title, 80)))
-                        || fresh.iter().any(|f| f.title.eq_ignore_ascii_case(&p.title));
-                    if !dup {
-                        fresh.push(p);
-                    }
-                }
-                Ok(fresh.into_iter().take(count).collect())
+                Ok(dedup_picks(picks, taken, count))
             }
         }
         other => Err(other),
     }
+}
+
+fn dedup_picks(picks: Vec<tasks::Pick>, taken: &[Task], count: usize) -> Vec<tasks::Pick> {
+    let mut fresh: Vec<tasks::Pick> = Vec::new();
+    let mut fresh_titles: Vec<String> = Vec::new();
+    for p in picks {
+        let normalized = util::cut(&p.title, 80);
+        let dup = taken
+            .iter()
+            .any(|t| t.title.eq_ignore_ascii_case(&normalized))
+            || fresh_titles
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&normalized));
+        if !dup {
+            fresh_titles.push(normalized);
+            fresh.push(p);
+        }
+    }
+    fresh.into_iter().take(count).collect()
 }
 
 fn save(night: &Path, tasks: &[Task]) {
@@ -1301,5 +1310,35 @@ mod tests {
         assert_eq!(reserve_hit(&agent, &unknown), None);
         agent.reserve_percent = None;
         assert_eq!(reserve_hit(&agent, &low), None);
+    }
+
+    #[test]
+    fn dedup_picks_normalizes_whitespace_and_80_char_cut_within_batch() {
+        let long_prefix = "a".repeat(79);
+        let mk = |title: &str| tasks::Pick {
+            title: title.into(),
+            repo: None,
+            kind: None,
+            brief: None,
+            why: None,
+            candidates: Vec::new(),
+        };
+        let picks = vec![
+            mk("Fix  the  auth  bug"),
+            mk("Fix the auth bug"),
+            mk(&format!("{long_prefix} first suffix")),
+            mk(&format!("{long_prefix} second suffix")),
+            mk("Distinct task"),
+        ];
+        let deduped = dedup_picks(picks, &[], 5);
+        let titles: Vec<&str> = deduped.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Fix  the  auth  bug",
+                &format!("{long_prefix} first suffix"),
+                "Distinct task",
+            ]
+        );
     }
 }
