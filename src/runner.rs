@@ -19,10 +19,16 @@ pub fn stopped() -> bool {
     STOP.load(Ordering::SeqCst)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TickAction {
     Continue,
     Stop,
+    StopCondition {
+        name: String,
+        recheck_at: Option<DateTime<Local>>,
+        wait_until: Option<DateTime<Local>>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +36,12 @@ pub enum Outcome {
     Ok,
     Limit(Option<DateTime<Local>>),
     Reserved,
+    StopCondition {
+        name: String,
+        recheck_at: Option<DateTime<Local>>,
+        wait_until: Option<DateTime<Local>>,
+        error: Option<String>,
+    },
     Failed(String),
     Timeout(DateTime<Local>),
 }
@@ -94,6 +106,7 @@ pub fn invoke(
     }
     let mut last_tick = std::time::Instant::now();
     let mut reserved = false;
+    let mut stop_condition = None;
     let mut timed_out_at = None;
     let status = loop {
         match child.try_wait() {
@@ -102,13 +115,29 @@ pub fn invoke(
                 std::thread::sleep(Duration::from_millis(500));
                 if last_tick.elapsed() >= Duration::from_secs(30) {
                     last_tick = std::time::Instant::now();
-                    if tick() == TickAction::Stop {
-                        reserved = true;
-                        #[cfg(windows)]
-                        stop(&mut child, job.as_ref());
-                        #[cfg(not(windows))]
-                        stop(&mut child);
-                        break None;
+                    match tick() {
+                        TickAction::Continue => {}
+                        TickAction::Stop => {
+                            reserved = true;
+                            #[cfg(windows)]
+                            stop(&mut child, job.as_ref());
+                            #[cfg(not(windows))]
+                            stop(&mut child);
+                            break None;
+                        }
+                        TickAction::StopCondition {
+                            name,
+                            recheck_at,
+                            wait_until,
+                            error,
+                        } => {
+                            stop_condition = Some((name, recheck_at, wait_until, error));
+                            #[cfg(windows)]
+                            stop(&mut child, job.as_ref());
+                            #[cfg(not(windows))]
+                            stop(&mut child);
+                            break None;
+                        }
                     }
                 }
             }
@@ -133,6 +162,14 @@ pub fn invoke(
         stop(&mut child);
     }
     let Some(status) = status else {
+        if let Some((name, recheck_at, wait_until, error)) = stop_condition {
+            return Outcome::StopCondition {
+                name,
+                recheck_at,
+                wait_until,
+                error,
+            };
+        }
         return if reserved {
             Outcome::Reserved
         } else {
@@ -183,7 +220,7 @@ fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
 }
 
 #[cfg(windows)]
-mod job {
+pub(crate) mod job {
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
 
@@ -196,11 +233,11 @@ mod job {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
-    pub use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+    pub(crate) use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
     /// Let a child created with CREATE_SUSPENDED run. std keeps no thread handle, so find its threads.
-    pub fn resume(child: &Child) -> bool {
+    pub(crate) fn resume(child: &Child) -> bool {
         // SAFETY: the snapshot and thread handles are opened and closed here; the entry is zeroed with its size set.
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -226,12 +263,12 @@ mod job {
         }
     }
 
-    pub struct Job(HANDLE);
+    pub(crate) struct Job(HANDLE);
 
     impl Job {
         /// A job that holds `child` and every process it starts. None when Windows refuses; the caller then
         /// falls back to ending the direct child only.
-        pub fn holding(child: &Child) -> Option<Job> {
+        pub(crate) fn holding(child: &Child) -> Option<Job> {
             // SAFETY: plain Win32 calls on handles owned here; the info struct is zeroed and then filled in.
             unsafe {
                 let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -254,7 +291,7 @@ mod job {
             }
         }
 
-        pub fn terminate(&self) {
+        pub(crate) fn terminate(&self) {
             // SAFETY: the handle stays open until this value is dropped.
             unsafe {
                 TerminateJobObject(self.0, 1);
@@ -335,6 +372,7 @@ mod unix_tests {
             reserve_percent: None,
             weekly_reserve_percent: None,
             daily_requests: None,
+            stop: None,
         };
         let outcome = invoke(
             &agent,
@@ -370,6 +408,7 @@ mod unix_tests {
             reserve_percent: None,
             weekly_reserve_percent: None,
             daily_requests: None,
+            stop: None,
         };
         let outcome = invoke(
             &agent,
@@ -542,6 +581,7 @@ mod windows_tests {
             reserve_percent: None,
             weekly_reserve_percent: None,
             daily_requests: None,
+            stop: None,
         }
     }
 

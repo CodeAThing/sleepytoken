@@ -946,6 +946,7 @@ mod tests {
             reserve_percent: None,
             weekly_reserve_percent: None,
             daily_requests: None,
+            stop: None,
             path: None,
             like: None,
             env: Vec::new(),

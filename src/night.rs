@@ -17,6 +17,7 @@ use crate::report;
 use crate::runner::{self, Outcome, TickAction};
 use crate::schedule::{self, Schedule};
 use crate::sources;
+use crate::stop;
 use crate::tasks::{self, Phase, Status, Task};
 use crate::ui::{self, safe_println};
 use crate::usage::{self, Usage};
@@ -41,6 +42,9 @@ pub struct AgentState {
     pub agent: Agent,
     pub usage: Usage,
     pub blocked_until: Option<DateTime<Local>>,
+    pub stop_until: Option<DateTime<Local>>,
+    pub stop_next_check: Option<DateTime<Local>>,
+    pub stop_note: Option<String>,
     pub runs: u32,
     pub limits: u32,
     pub failures_in_row: u32,
@@ -142,6 +146,69 @@ fn reserve_idle((left, reserve, weekly): (f64, f64, bool)) -> String {
     }
 }
 
+/// When a stop command asks to look again after a stop, the time only holds if it is still future
+/// at the moment the reply is read and before wake. The decision is made then so cleanup after a
+/// mid-run stop cannot turn a requested recheck into retirement.
+fn stop_wait_at(
+    recheck_at: Option<DateTime<Local>>,
+    checked: DateTime<Local>,
+    wake: DateTime<Local>,
+) -> Option<DateTime<Local>> {
+    recheck_at.filter(|at| *at > checked && *at < wake)
+}
+
+/// How long a stop check may run before its caller's deadline. The command timeout and the
+/// remaining run time both cap it, so a slow helper cannot hold an agent past wake or its run cap.
+fn stop_budget(deadline: DateTime<Local>) -> Option<Duration> {
+    let remaining = deadline.signed_duration_since(Local::now()).to_std().ok()?;
+    Some(remaining.min(stop::TIMEOUT))
+}
+
+/// One stop-condition check for an agent, updating its next-check time and turning a stop or
+/// failure into a tick action.
+fn stop_tick(
+    stop: &stop::Stop,
+    shared: &Mutex<Shared>,
+    i: usize,
+    wake: DateTime<Local>,
+    deadline: DateTime<Local>,
+) -> TickAction {
+    let now = Local::now();
+    let should_check = {
+        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.agents[i].stop_next_check.is_none_or(|at| at <= now)
+    };
+    if !should_check {
+        return TickAction::Continue;
+    }
+    let Some(timeout) = stop_budget(deadline) else {
+        return TickAction::Continue;
+    };
+    match stop::check_with_timeout(stop, timeout) {
+        stop::Check::Continue { recheck_at } => {
+            let checked = Local::now();
+            let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.agents[i].stop_next_check = recheck_at.filter(|at| *at > checked);
+            TickAction::Continue
+        }
+        stop::Check::Stop { recheck_at } => {
+            let checked = Local::now();
+            TickAction::StopCondition {
+                name: stop.name.clone(),
+                recheck_at,
+                wait_until: stop_wait_at(recheck_at, checked, wake),
+                error: None,
+            }
+        }
+        stop::Check::Failed(err) => TickAction::StopCondition {
+            name: stop.name.clone(),
+            recheck_at: None,
+            wait_until: None,
+            error: Some(err),
+        },
+    }
+}
+
 pub use crate::tasks::{queue_path, take_queue};
 
 /// What runs before any idea, and the pins that wait for the next night: the prompt, then each
@@ -180,6 +247,10 @@ fn pick_failure(outcome: &Outcome) -> String {
         Outcome::Failed(msg) => msg.clone(),
         Outcome::Timeout(at) => format!("still running at {}, stopped it", at.format("%H:%M")),
         Outcome::Reserved => "it reached its morning budget reserve".into(),
+        Outcome::StopCondition { name, error, .. } => match error {
+            Some(_) => format!("its stop condition \"{name}\" failed"),
+            None => format!("its stop condition \"{name}\" asked to stop"),
+        },
         Outcome::Limit(_) => "it hit its usage limit".into(),
         Outcome::Ok => "it gave no list".into(),
     }
@@ -344,34 +415,99 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
     };
     log.emit("start", "", "", &message);
 
-    let mut states: Vec<AgentState> = runnable
-        .into_iter()
-        .map(|mut agent| {
-            if let Some(r) = opts.reserve_override
-                && supports_reserve(&agent)
-            {
-                agent.reserve_percent = (r > 0.0).then_some(r);
-            }
-            let usage = usage::read(&agent);
-            let hit = reserve_hit(&agent, &usage);
-            AgentState {
-                blocked_until: usage.blocked_until.filter(|u| *u > start),
-                agent,
-                usage,
-                runs: 0,
-                limits: 0,
-                failures_in_row: 0,
-                retired: hit.is_some(),
-                weekly_reserved: hit.is_some_and(|(_, _, weekly)| weekly),
-                worked: chrono::Duration::zero(),
-            }
-        })
-        .collect();
-    for s in &states {
-        log.emit("agent", &s.agent.name, "", &usage_line(&s.agent, &s.usage));
-        if let Some(hit) = reserve_hit(&s.agent, &s.usage) {
-            log.emit("idle", &s.agent.name, "", &reserve_idle(hit));
+    let mut states: Vec<AgentState> = Vec::with_capacity(runnable.len());
+    for mut agent in runnable {
+        if let Some(r) = opts.reserve_override
+            && supports_reserve(&agent)
+        {
+            agent.reserve_percent = (r > 0.0).then_some(r);
         }
+        let usage = usage::read(&agent);
+        let hit = reserve_hit(&agent, &usage);
+        let mut state = AgentState {
+            blocked_until: usage.blocked_until.filter(|u| *u > start),
+            agent,
+            usage,
+            stop_until: None,
+            stop_next_check: None,
+            stop_note: None,
+            runs: 0,
+            limits: 0,
+            failures_in_row: 0,
+            retired: hit.is_some(),
+            weekly_reserved: hit.is_some_and(|(_, _, weekly)| weekly),
+            worked: chrono::Duration::zero(),
+        };
+        let mut stop_event = None;
+        if !opts.dry_run
+            && hit.is_none()
+            && let Some(condition) = state.agent.stop.clone()
+        {
+            let timeout = stop_budget(sched.wake).unwrap_or(Duration::ZERO);
+            match stop::check_with_timeout(&condition, timeout) {
+                stop::Check::Continue { recheck_at } => {
+                    let checked = Local::now();
+                    state.stop_next_check = recheck_at.filter(|at| *at > checked);
+                }
+                stop::Check::Stop { recheck_at } => {
+                    let checked = Local::now();
+                    let wait = stop_wait_at(recheck_at, checked, sched.wake);
+                    if let Some(at) = wait {
+                        state.stop_until = Some(at);
+                        state.stop_note = Some(format!(
+                            "stop condition \"{}\" asked to stop, rechecks at {}",
+                            condition.name,
+                            clock(at, checked)
+                        ));
+                        stop_event = Some((
+                            "idle",
+                            format!(
+                                "stop condition \"{}\" asked to stop · recheck at {}",
+                                condition.name,
+                                clock(at, checked)
+                            ),
+                        ));
+                    } else {
+                        state.retired = true;
+                        state.stop_note =
+                            Some(format!("stopped by stop condition \"{}\"", condition.name));
+                        let msg = match recheck_at.filter(|at| *at >= sched.wake) {
+                            Some(at) => format!(
+                                "stop condition \"{}\" asked to stop · next check {} is after your wake time",
+                                condition.name,
+                                clock(at, checked)
+                            ),
+                            None => format!("stop condition \"{}\" asked to stop", condition.name),
+                        };
+                        stop_event = Some(("idle", msg));
+                    }
+                }
+                stop::Check::Failed(err) => {
+                    state.retired = true;
+                    state.stop_note = Some(format!(
+                        "stopped: stop condition \"{}\" failed",
+                        condition.name
+                    ));
+                    stop_event = Some((
+                        "fail",
+                        format!("stop condition \"{}\" failed: {err}", condition.name),
+                    ));
+                }
+            }
+        }
+        log.emit(
+            "agent",
+            &state.agent.name,
+            "",
+            &usage_line(&state.agent, &state.usage),
+        );
+        if let Some(hit) = reserve_hit(&state.agent, &state.usage) {
+            log.emit("idle", &state.agent.name, "", &reserve_idle(hit));
+        }
+        if let Some((kind, msg)) = stop_event {
+            log.emit(kind, &state.agent.name, "", &msg);
+        }
+        states.push(state);
     }
     let _awake = awake.unwrap_or_else(Awake::new);
 
@@ -506,7 +642,10 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
             if runner::stopped() {
                 break;
             }
-            if states[i].blocked_until.is_some() || states[i].retired {
+            if states[i].blocked_until.is_some()
+                || states[i].stop_until.is_some()
+                || states[i].retired
+            {
                 continue;
             }
             log.emit(
@@ -518,15 +657,17 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
                     states[i].agent.name
                 ),
             );
-            match pick(
-                &states[i].agent,
-                &candidates,
-                want,
-                &task_list,
-                &done_titles,
-                &night,
-                sched.wake,
-            ) {
+            // The opening pick skips the periodic stop check, matching the built-in reserve
+            // cadence. Refill picks below check it while they run.
+            let input = PickInput {
+                candidates: &candidates,
+                count: want,
+                taken: &task_list,
+                done: &done_titles,
+            };
+            match pick(&states[i].agent, input, &night, sched.wake, &mut || {
+                TickAction::Continue
+            }) {
                 Ok(picks) => {
                     states[i].runs += 1;
                     for p in &picks {
@@ -745,15 +886,26 @@ fn picker_order(states: &[AgentState], picker: Option<&str>) -> Vec<usize> {
     order
 }
 
+struct PickInput<'a> {
+    candidates: &'a [Candidate],
+    count: usize,
+    taken: &'a [Task],
+    done: &'a [String],
+}
+
 fn pick(
     agent: &Agent,
-    candidates: &[Candidate],
-    count: usize,
-    taken: &[Task],
-    done: &[String],
+    input: PickInput<'_>,
     night: &Path,
     wake: DateTime<Local>,
+    tick: &mut dyn FnMut() -> TickAction,
 ) -> std::result::Result<Vec<tasks::Pick>, Outcome> {
+    let PickInput {
+        candidates,
+        count,
+        taken,
+        done,
+    } = input;
     let dir = night.join(".picker");
     std::fs::create_dir_all(&dir).map_err(|e| Outcome::Failed(e.to_string()))?;
     let titles: Vec<String> = taken.iter().map(|t| t.title.clone()).collect();
@@ -769,7 +921,7 @@ fn pick(
         &dir,
         &log,
         deadline,
-        &mut || TickAction::Continue,
+        tick,
     ) {
         Outcome::Ok => {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
@@ -850,12 +1002,58 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         if now >= sched.wake || runner::stopped() {
             break;
         }
-        let (blocked, retired) = {
+        let (blocked, stop_until, retired) = {
             let s = lock();
-            (s.agents[i].blocked_until, s.agents[i].retired)
+            (
+                s.agents[i].blocked_until,
+                s.agents[i].stop_until,
+                s.agents[i].retired,
+            )
         };
         if retired {
             break;
+        }
+        if let Some(until) = stop_until {
+            if until > now {
+                if until >= sched.wake {
+                    let mut s = lock();
+                    s.agents[i].stop_until = None;
+                    s.agents[i].retired = true;
+                    if let Some(stop) = &agent.stop {
+                        s.agents[i].stop_note =
+                            Some(format!("stopped by stop condition \"{}\"", stop.name));
+                    }
+                    drop(s);
+                    if let Some(stop) = &agent.stop {
+                        log.emit(
+                            "idle",
+                            me,
+                            "",
+                            &format!(
+                                "stop condition \"{}\" asked to stop · next check {} is after your wake time",
+                                stop.name,
+                                clock(until, now)
+                            ),
+                        );
+                    }
+                    break;
+                }
+                sleep_until(until.min(sched.wake));
+                continue;
+            }
+            let mut s = lock();
+            s.agents[i].stop_until = None;
+            s.agents[i].stop_note = None;
+            drop(s);
+            if let Some(stop) = &agent.stop {
+                log.emit(
+                    "note",
+                    me,
+                    "",
+                    &format!("rechecking stop condition \"{}\"", stop.name),
+                );
+            }
+            continue;
         }
         if (agent.reserve_percent.is_some() || agent.weekly_reserve_percent.is_some())
             && agent.usage != crate::agents::UsageKind::None
@@ -869,6 +1067,82 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                 log.emit("idle", me, "", &reserve_idle(hit));
                 break;
             }
+        }
+        if let Some(stop) = &agent.stop {
+            let should_check = {
+                let s = lock();
+                s.agents[i].stop_next_check.is_none_or(|at| at <= now)
+            };
+            if should_check {
+                let Some(timeout) = stop_budget(sched.wake) else {
+                    break;
+                };
+                match stop::check_with_timeout(stop, timeout) {
+                    stop::Check::Continue { recheck_at } => {
+                        let checked = Local::now();
+                        let mut s = lock();
+                        s.agents[i].stop_next_check = recheck_at.filter(|at| *at > checked);
+                    }
+                    stop::Check::Stop { recheck_at } => {
+                        let checked = Local::now();
+                        let wait = stop_wait_at(recheck_at, checked, sched.wake);
+                        if let Some(at) = wait {
+                            let mut s = lock();
+                            s.agents[i].stop_until = Some(at);
+                            s.agents[i].stop_next_check = None;
+                            s.agents[i].stop_note = Some(format!(
+                                "stop condition \"{}\" asked to stop, rechecks at {}",
+                                stop.name,
+                                clock(at, checked)
+                            ));
+                            drop(s);
+                            log.emit(
+                                "idle",
+                                me,
+                                "",
+                                &format!(
+                                    "stop condition \"{}\" asked to stop · recheck at {}",
+                                    stop.name,
+                                    clock(at, checked)
+                                ),
+                            );
+                            continue;
+                        }
+                        let mut s = lock();
+                        s.agents[i].retired = true;
+                        s.agents[i].stop_note =
+                            Some(format!("stopped by stop condition \"{}\"", stop.name));
+                        drop(s);
+                        let note = match recheck_at.filter(|at| *at >= sched.wake) {
+                            Some(at) => format!(
+                                "stop condition \"{}\" asked to stop · next check {} is after your wake time",
+                                stop.name,
+                                clock(at, checked)
+                            ),
+                            None => format!("stop condition \"{}\" asked to stop", stop.name),
+                        };
+                        log.emit("idle", me, "", &note);
+                        break;
+                    }
+                    stop::Check::Failed(err) => {
+                        let mut s = lock();
+                        s.agents[i].retired = true;
+                        s.agents[i].stop_note =
+                            Some(format!("stopped: stop condition \"{}\" failed", stop.name));
+                        drop(s);
+                        log.emit(
+                            "fail",
+                            me,
+                            "",
+                            &format!("stop condition \"{}\" failed: {err}", stop.name),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        if Local::now() >= sched.wake || runner::stopped() {
+            break;
         }
         if let Some(until) = blocked {
             if until > now {
@@ -899,7 +1173,12 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                 .agents
                 .iter()
                 .enumerate()
-                .filter(|(j, a)| *j != i && !a.retired && a.blocked_until.is_none_or(|u| u <= now))
+                .filter(|(j, a)| {
+                    *j != i
+                        && !a.retired
+                        && a.blocked_until.is_none_or(|u| u <= now)
+                        && a.stop_until.is_none_or(|u| u <= now)
+                })
                 .map(|(_, a)| a.agent.name.as_str())
                 .collect();
             match choose(&s.tasks, me, &ready_peers) {
@@ -930,15 +1209,25 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                     "",
                     &format!("{me} is choosing more work from your ideas"),
                 );
-                let result = pick(
-                    &agent,
-                    &candidates,
-                    want,
-                    &taken,
-                    &done_titles,
-                    night,
-                    sched.wake,
-                );
+                let mut pick_check = std::time::Instant::now();
+                let pick_deadline = (Local::now() + chrono::Duration::minutes(20)).min(sched.wake);
+                let mut pick_tick = || -> TickAction {
+                    if pick_check.elapsed() < Duration::from_secs(60) {
+                        return TickAction::Continue;
+                    }
+                    pick_check = std::time::Instant::now();
+                    let Some(stop) = &agent.stop else {
+                        return TickAction::Continue;
+                    };
+                    stop_tick(stop, shared, i, sched.wake, pick_deadline)
+                };
+                let input = PickInput {
+                    candidates: &candidates,
+                    count: want,
+                    taken: &taken,
+                    done: &done_titles,
+                };
+                let result = pick(&agent, input, night, sched.wake, &mut pick_tick);
                 let mut s = lock();
                 s.refilling = false;
                 s.agents[i].runs += 1;
@@ -980,6 +1269,57 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                             "",
                             &format!("back at {}", clock(until, Local::now())),
                         );
+                    }
+                    Err(Outcome::StopCondition {
+                        name,
+                        recheck_at,
+                        wait_until,
+                        error,
+                    }) => {
+                        s.agents[i].stop_next_check = None;
+                        let now = Local::now();
+                        if let Some(err) = error {
+                            s.agents[i].retired = true;
+                            s.agents[i].stop_until = None;
+                            s.agents[i].stop_note =
+                                Some(format!("stopped: stop condition \"{name}\" failed"));
+                            log.emit(
+                                "fail",
+                                me,
+                                "",
+                                &format!("stop condition \"{name}\" failed: {err}"),
+                            );
+                        } else if let Some(at) = wait_until {
+                            s.agents[i].stop_until = Some(at);
+                            s.agents[i].stop_note = Some(format!(
+                                "stop condition \"{name}\" asked to stop, rechecks at {}",
+                                clock(at, now)
+                            ));
+                            let when = if at > now {
+                                format!("recheck at {}", clock(at, now))
+                            } else {
+                                "recheck now".to_string()
+                            };
+                            log.emit(
+                                "idle",
+                                me,
+                                "",
+                                &format!("stop condition \"{name}\" asked to stop · {when}"),
+                            );
+                        } else {
+                            s.agents[i].retired = true;
+                            s.agents[i].stop_until = None;
+                            s.agents[i].stop_note =
+                                Some(format!("stopped by stop condition \"{name}\""));
+                            let note = match recheck_at.filter(|at| *at >= sched.wake) {
+                                Some(at) => format!(
+                                    "stop condition \"{name}\" asked to stop · next check {} is after your wake time",
+                                    clock(at, now)
+                                ),
+                                None => format!("stop condition \"{name}\" asked to stop"),
+                            };
+                            log.emit("idle", me, "", &note);
+                        }
                     }
                     Err(_) => s.no_more_ideas = true,
                 }
@@ -1080,25 +1420,40 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         let mut weekly_stop = None;
         let mut tick = || -> TickAction {
             let mut low_reason = None;
-            let mut stop_for_reserve = false;
-            if live_usage && last_check.elapsed() >= Duration::from_secs(60) {
+            let mut stop_action = None;
+            if last_check.elapsed() >= Duration::from_secs(60) {
                 last_check = std::time::Instant::now();
-                let current = usage::read(&agent);
-                if let Some((left, reserve, weekly)) = reserve_hit(&agent, &current) {
-                    low_saved = true;
-                    stop_for_reserve = true;
-                    weekly_stop = weekly.then_some(reserve);
-                    let shown = util::set_percent(reserve);
-                    low_reason = Some(if weekly {
-                        format!("{left:.0}% of the week left, weekly reserve {shown}%")
-                    } else {
-                        format!("{left:.0}% left, reserve {shown}%")
-                    });
-                } else if !low_saved
-                    && let Some(left) = current.min_left_percent()
-                    && left <= opts.save_at
+                if live_usage {
+                    let current = usage::read(&agent);
+                    if let Some((left, reserve, weekly)) = reserve_hit(&agent, &current) {
+                        low_saved = true;
+                        weekly_stop = weekly.then_some(reserve);
+                        let shown = util::set_percent(reserve);
+                        low_reason = Some(if weekly {
+                            format!("{left:.0}% of the week left, weekly reserve {shown}%")
+                        } else {
+                            format!("{left:.0}% left, reserve {shown}%")
+                        });
+                        stop_action = Some(TickAction::Stop);
+                    } else if !low_saved
+                        && let Some(left) = current.min_left_percent()
+                        && left <= opts.save_at
+                    {
+                        low_reason = Some(format!("{left:.0}% left"));
+                    }
+                }
+                if stop_action.is_none()
+                    && let Some(stop) = &agent.stop
                 {
-                    low_reason = Some(format!("{left:.0}% left"));
+                    let action = stop_tick(stop, shared, i, sched.wake, deadline);
+                    if let TickAction::StopCondition { name, error, .. } = &action {
+                        low_saved = true;
+                        low_reason = Some(match error {
+                            Some(err) => format!("stop condition \"{name}\" failed: {err}"),
+                            None => format!("stop condition \"{name}\" asked to stop"),
+                        });
+                        stop_action = Some(action);
+                    }
                 }
             }
             let is_low = low_reason.is_some();
@@ -1112,11 +1467,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                     tasks::Checkpoint::Saved(stat) => format!("{why} · {stat}"),
                     tasks::Checkpoint::NothingNew => format!("{why} · nothing new"),
                     tasks::Checkpoint::Failed => {
-                        return if stop_for_reserve {
-                            TickAction::Stop
-                        } else {
-                            TickAction::Continue
-                        };
+                        return stop_action.unwrap_or(TickAction::Continue);
                     }
                 };
                 last_save = std::time::Instant::now();
@@ -1126,11 +1477,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                 log.emit("saved", me, &task.slug, &detail);
                 refresh_report(shared, night);
             }
-            if stop_for_reserve {
-                TickAction::Stop
-            } else {
-                TickAction::Continue
-            }
+            stop_action.unwrap_or(TickAction::Continue)
         };
         let outcome = runner::invoke(
             &agent, &matcher, &prompt, &task.dir, &log_path, deadline, &mut tick,
@@ -1143,15 +1490,23 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         // so another worker cannot claim the worktree before the handoff note and commit finish.
         let stop_reason = match &outcome {
             Outcome::Ok => None,
-            Outcome::Limit(_) => Some("it hit its usage limit"),
-            Outcome::Reserved if weekly_stop.is_some() => Some("it reached its weekly reserve"),
-            Outcome::Reserved => Some("it reached its morning budget reserve"),
-            Outcome::Timeout(at) if *at >= sched.wake => Some("the night ended at your wake time"),
-            Outcome::Timeout(_) if runner::stopped() => Some("you stopped the night"),
-            Outcome::Timeout(_) => Some("its run took too long"),
-            Outcome::Failed(_) => Some("it exited with an error"),
+            Outcome::Limit(_) => Some("it hit its usage limit".to_string()),
+            Outcome::Reserved if weekly_stop.is_some() => {
+                Some("it reached its weekly reserve".to_string())
+            }
+            Outcome::Reserved => Some("it reached its morning budget reserve".to_string()),
+            Outcome::StopCondition { name, error, .. } => Some(match error {
+                Some(_) => format!("its stop condition \"{name}\" failed"),
+                None => format!("stop condition \"{name}\" asked to stop"),
+            }),
+            Outcome::Timeout(at) if *at >= sched.wake => {
+                Some("the night ended at your wake time".to_string())
+            }
+            Outcome::Timeout(_) if runner::stopped() => Some("you stopped the night".to_string()),
+            Outcome::Timeout(_) => Some("its run took too long".to_string()),
+            Outcome::Failed(_) => Some("it exited with an error".to_string()),
         };
-        if let Some(why) = stop_reason {
+        if let Some(why) = &stop_reason {
             let tail = util::read_tail(&log_path, 4096);
             let last = tail
                 .lines()
@@ -1163,6 +1518,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
         let msg = format!(
             "sleepytoken: {me} run {run_no} ({label}){}",
             stop_reason
+                .as_deref()
                 .map(|w| format!(", stopped: {w}"))
                 .unwrap_or_default()
         );
@@ -1228,6 +1584,64 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                     ),
                 );
             }
+            Outcome::StopCondition {
+                name,
+                recheck_at,
+                wait_until,
+                error,
+            } => {
+                st.failures_in_row = 0;
+                st.stop_next_check = None;
+                if let Some(err) = error {
+                    st.retired = true;
+                    st.stop_until = None;
+                    st.stop_note = Some(format!("stopped: stop condition \"{name}\" failed"));
+                    log.emit(
+                        "fail",
+                        me,
+                        &task.slug,
+                        &format!("stop condition \"{name}\" failed: {err}"),
+                    );
+                } else if let Some(at) = *wait_until {
+                    let now = Local::now();
+                    st.stop_until = Some(at);
+                    st.stop_note = Some(format!(
+                        "stop condition \"{name}\" asked to stop, rechecks at {}",
+                        clock(at, now)
+                    ));
+                    let when = if at > now {
+                        format!("recheck at {}", clock(at, now))
+                    } else {
+                        "recheck now".to_string()
+                    };
+                    log.emit(
+                        "idle",
+                        me,
+                        &task.slug,
+                        &format!(
+                            "stop condition \"{name}\" asked to stop · {when} · {} goes back in the queue",
+                            task.slug
+                        ),
+                    );
+                } else {
+                    let now = Local::now();
+                    st.retired = true;
+                    st.stop_until = None;
+                    st.stop_note = Some(format!("stopped by stop condition \"{name}\""));
+                    let note = match recheck_at.filter(|at| *at >= sched.wake) {
+                        Some(at) => format!(
+                            "stop condition \"{name}\" asked to stop · next check {} is after your wake time · {} goes back in the queue",
+                            clock(at, now),
+                            task.slug
+                        ),
+                        None => format!(
+                            "stop condition \"{name}\" asked to stop · {} goes back in the queue",
+                            task.slug
+                        ),
+                    };
+                    log.emit("idle", me, &task.slug, &note);
+                }
+            }
             Outcome::Timeout(_) if ended_externally => {}
             Outcome::Failed(_) | Outcome::Timeout(_) => {
                 st.failures_in_row += 1;
@@ -1277,7 +1691,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                     &format!("still running after {} min, stopped it", sched.run_minutes),
                 );
             }
-            Outcome::Limit(_) | Outcome::Reserved => {}
+            Outcome::Limit(_) | Outcome::Reserved | Outcome::StopCondition { .. } => {}
         }
         if t.status != Status::Done && (t.failures >= 3 || t.runs >= 12) {
             t.status = Status::Failed;
@@ -1477,6 +1891,7 @@ mod tests {
             reserve_percent: Some(20.0),
             weekly_reserve_percent: None,
             daily_requests: None,
+            stop: None,
             path: None,
             like: None,
             env: Vec::new(),
@@ -1531,5 +1946,18 @@ mod tests {
         );
         agent.weekly_reserve_percent = Some(0.0);
         assert_eq!(reserve_hit(&agent, &week), None);
+    }
+
+    #[test]
+    fn stop_budget_never_exceeds_the_deadline_or_command_timeout() {
+        let now = Local::now();
+        assert_eq!(
+            stop_budget(now + chrono::Duration::minutes(5)),
+            Some(stop::TIMEOUT)
+        );
+        let short = stop_budget(now + chrono::Duration::seconds(1)).unwrap();
+        assert!(short <= Duration::from_secs(1));
+        assert!(short > Duration::ZERO);
+        assert!(stop_budget(now - chrono::Duration::seconds(1)).is_none());
     }
 }

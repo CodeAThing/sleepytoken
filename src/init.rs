@@ -356,6 +356,7 @@ fn format_show_with(
     }
     cfg.check_retry_minutes()?;
     cfg.check_reserves()?;
+    cfg.check_stops()?;
     cfg.check_agents()?;
 
     let path = default_config_path(explicit);
@@ -568,6 +569,9 @@ fn format_show_with(
             }
             if over.sandbox == Some(true) {
                 notes.push("sandbox on".to_string());
+            }
+            if let Some(stop) = &over.stop {
+                notes.push(format!("stop {stop}"));
             }
             let mut invalid_patterns = Vec::new();
             let mut empty_pattern = false;

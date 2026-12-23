@@ -175,9 +175,13 @@ fn agent_end_state(a: &AgentState, end: DateTime<Local>) -> String {
             "stopped after failures".to_string()
         } else if a.weekly_reserved {
             "kept its weekly reserve".to_string()
+        } else if let Some(note) = &a.stop_note {
+            note.clone()
         } else {
             "kept its morning reserve".to_string()
         }
+    } else if let Some(note) = &a.stop_note {
+        note.clone()
     } else if let Some(u) = a.blocked_until.filter(|u| *u > end) {
         // A weekly window can reset days after the night: then the day is named too, so
         // `until Wed 09:00` does not read as this morning.
@@ -438,12 +442,16 @@ mod tests {
                 reserve_percent: None,
                 weekly_reserve_percent: None,
                 daily_requests: None,
+                stop: None,
                 path: None,
                 like: None,
                 env: Vec::new(),
             },
             usage: crate::usage::Usage::default(),
             blocked_until: None,
+            stop_until: None,
+            stop_next_check: None,
+            stop_note: None,
             runs,
             limits,
             failures_in_row: 0,

@@ -20,6 +20,7 @@ pub struct Config {
     pub save_at_percent: Option<f64>,
     pub notify_url: Option<String>,
     pub sources: Sources,
+    pub stops: BTreeMap<String, StopCondition>,
     pub agents: BTreeMap<String, AgentOverride>,
     pub handoff: Handoff,
 }
@@ -35,6 +36,12 @@ pub struct Handoff {
     /// The agent may write `QUESTIONS.md`: a decision it will not make alone. A question marked
     /// blocking stops its task until the user answers it.
     pub questions: bool,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StopCondition {
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,6 +64,8 @@ pub struct AgentOverride {
     pub reserve_percent: Option<f64>,
     pub weekly_reserve_percent: Option<f64>,
     pub daily_requests: Option<u64>,
+    /// A named `[stops.<name>]` command that can stop this agent.
+    pub stop: Option<String>,
     /// Another account of a built-in agent: the entry runs that agent's own command, limit
     /// patterns and usage reading. Needs `config_dir`.
     pub like: Option<String>,
@@ -93,6 +102,39 @@ impl Config {
                 {
                     anyhow::bail!("[agents.{name}] {key} must be between 0 and 100 (got {r})");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every `stop` must name a `[stops.<name>]` table with a command, so a typo is a config
+    /// error rather than an agent that silently runs without its stop condition.
+    pub fn check_stops(&self) -> Result<()> {
+        for (name, stop) in &self.stops {
+            if stop
+                .command
+                .first()
+                .is_none_or(|program| program.trim().is_empty())
+            {
+                anyhow::bail!(
+                    "[stops.{name}] command must name a program, like [\"python3\", \"~/.sleepytoken/stop.py\"]"
+                );
+            }
+        }
+        for (name, over) in &self.agents {
+            let Some(stop) = &over.stop else {
+                continue;
+            };
+            if !self.stops.contains_key(stop) {
+                let known: Vec<&str> = self.stops.keys().map(String::as_str).collect();
+                let known = if known.is_empty() {
+                    "no [stops.<name>] tables are defined".to_string()
+                } else {
+                    format!("defined: {}", known.join(", "))
+                };
+                anyhow::bail!(
+                    "[agents.{name}] stop = \"{stop}\" names no [stops.{stop}] ({known})"
+                );
             }
         }
         Ok(())
@@ -272,5 +314,47 @@ reserve_percent = 20
         assert_eq!(cfg.agents["claude"].enabled, Some(false));
         assert_eq!(cfg.agents["mine"].command.as_ref().unwrap()[0], "my-agent");
         assert_eq!(cfg.agents["mine"].reserve_percent, Some(20.0));
+    }
+
+    #[test]
+    fn stop_conditions_must_name_a_defined_command() {
+        let cfg: Config = toml::from_str(
+            r#"
+[stops.opencode-go]
+command = ["python3", "~/.sleepytoken/opencode-go-stop.py"]
+[agents.pi]
+command = ["pi", "{prompt}"]
+stop = "opencode-go"
+[agents.other]
+command = ["other", "{prompt}"]
+stop = "opencode-go"
+"#,
+        )
+        .unwrap();
+        assert!(cfg.check_stops().is_ok());
+        assert_eq!(cfg.stops["opencode-go"].command.len(), 2);
+
+        let unknown: Config = toml::from_str(
+            r#"
+[stops.known]
+command = ["true"]
+[agents.pi]
+command = ["pi", "{prompt}"]
+stop = "typo"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unknown.check_stops().unwrap_err().to_string(),
+            "[agents.pi] stop = \"typo\" names no [stops.typo] (defined: known)"
+        );
+
+        let empty: Config = toml::from_str("[stops.go]\n").unwrap();
+        assert_eq!(
+            empty.check_stops().unwrap_err().to_string(),
+            "[stops.go] command must name a program, like [\"python3\", \"~/.sleepytoken/stop.py\"]"
+        );
+        let empty_bin: Config = toml::from_str("[stops.go]\ncommand = [\"  \"]\n").unwrap();
+        assert!(empty_bin.check_stops().is_err());
     }
 }
