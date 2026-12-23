@@ -748,6 +748,47 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_limit_messages() {
+        use chrono_tz::Europe::Istanbul;
+
+        let agents = crate::agents::all(&crate::config::Config::default());
+        let claude = agents.iter().find(|a| a.name == "claude").unwrap();
+        let matcher = Matcher::new(&claude.limit_patterns);
+        let afternoon = zoned(Istanbul, 2026, 12, 8, 15, 0);
+        let night = zoned(Istanbul, 2026, 12, 8, 23, 0);
+
+        // Claude Code API error messages from local session logs.
+        for (text, now, want) in [
+            (
+                "You've hit your 5-hour limit · resets 12:50am (Europe/Istanbul)",
+                night,
+                Some(zoned(Istanbul, 2026, 12, 9, 0, 50)),
+            ),
+            (
+                "You've hit your weekly limit · resets 4pm (Europe/Istanbul)",
+                afternoon,
+                Some(zoned(Istanbul, 2026, 12, 8, 16, 0)),
+            ),
+            (
+                "You've hit your session limit · resets 12:30am (Europe/Istanbul)",
+                night,
+                Some(zoned(Istanbul, 2026, 12, 9, 0, 30)),
+            ),
+            (
+                "You've hit your monthly spend limit · raise it at claude.ai/settings/usage?from=cc_cli_limit_message",
+                afternoon,
+                None,
+            ),
+        ] {
+            assert!(
+                matcher.hit(text, ExitStatus::Failed, text.len() as u64),
+                "{text}"
+            );
+            assert_eq!(parse_reset(text, now), want, "{text}");
+        }
+    }
+
+    #[test]
     fn claude_spend_limit_text() {
         let text = "You've hit your monthly spend limit · your Fable limit resets Nov 25 at 9am (Europe/Istanbul). Switch to another model to continue.";
         let t = parse_reset(
