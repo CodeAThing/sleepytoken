@@ -563,6 +563,9 @@ fn format_show_with(
             if let Some(dir) = &over.config_dir {
                 notes.push(format!("config_dir {dir}"));
             }
+            if over.network == Some(false) && over.enabled != Some(false) {
+                notes.push("network off".to_string());
+            }
             let mut invalid_patterns = Vec::new();
             let mut empty_pattern = false;
             if let Some(patterns) = &over.limit_patterns
@@ -1380,6 +1383,23 @@ limit_patterns = ["", "out of tokens"]
         let missing_s = tmp.path().join("missing").to_string_lossy().into_owned();
         let kept = existing_note_dirs(&[notes_s.as_str(), alias_s.as_str(), missing_s.as_str()]);
         assert_eq!(kept, vec![notes_s]);
+    }
+
+    #[test]
+    fn config_shows_network_off_and_names_a_network_that_does_nothing() {
+        let cfg: Config = toml::from_str("[agents.codex]\nnetwork = false\n").unwrap();
+        let shown = ui::strip_ansi(&show(&cfg, None).unwrap());
+        assert!(shown.contains("network off"), "{shown}");
+        let cfg: Config =
+            toml::from_str("[agents.codex]\nenabled = false\nnetwork = false\n").unwrap();
+        let shown = ui::strip_ansi(&show(&cfg, None).unwrap());
+        assert!(!shown.contains("network off"), "{shown}");
+        let cfg: Config = toml::from_str("[agents.claude]\nnetwork = false\n").unwrap();
+        let err = show(&cfg, None).unwrap_err().to_string();
+        assert!(
+            err.starts_with("[agents.claude] network works only"),
+            "{err}"
+        );
     }
 
     #[test]

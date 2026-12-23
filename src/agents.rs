@@ -45,6 +45,12 @@ struct Builtin {
     usage: UsageKind,
 }
 
+/// The setting in the built-in Codex command that lets its shell commands reach the network,
+/// and what `network = false` puts in its place: said outright, so it also beats the user's
+/// own Codex config.
+const NETWORK_ON: &str = "sandbox_workspace_write.network_access=true";
+const NETWORK_OFF: &str = "sandbox_workspace_write.network_access=false";
+
 const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "claude",
@@ -82,7 +88,7 @@ const BUILTINS: &[Builtin] = &[
             "--sandbox",
             "workspace-write",
             "-c",
-            "sandbox_workspace_write.network_access=true",
+            NETWORK_ON,
             "--skip-git-repo-check",
             "{prompt}",
         ],
@@ -524,8 +530,23 @@ fn same_folder_key(dir: &str) -> String {
     key.trim_end_matches('/').to_string()
 }
 
-/// What is wrong with the account settings (`like`, `config_dir`) of the enabled agents in the
-/// config, as `(agent, message)`. An agent with a message here is left out of the night.
+/// What is wrong with `network` of `[agents.<name>]`: it changes the built-in Codex command
+/// only, and a safety setting that does nothing must not pass in silence.
+fn network_problem(name: &str, over: &AgentOverride) -> Option<&'static str> {
+    over.network?;
+    if over.like.as_deref().map_or(name, str::trim) != "codex" {
+        Some("network works only on codex and on an agent with like = \"codex\": remove it")
+    } else if over.command.as_ref().is_some_and(|cmd| !cmd.is_empty()) {
+        Some(
+            "network cannot be used with command: it changes the built-in codex command only. Remove command, or remove network and set it in your command",
+        )
+    } else {
+        None
+    }
+}
+
+/// What is wrong with the account settings (`like`, `config_dir`) and `network` of the enabled
+/// agents in the config, as `(agent, message)`. An agent with a message here is left out of the night.
 /// `env` reads the variables that move the files of the built-in agents.
 pub fn account_problems(
     cfg: &Config,
@@ -536,16 +557,19 @@ pub fn account_problems(
     // that were not moved. Two agents on one folder share its usage and its limit state.
     let mut homes: Vec<(String, &'static str, String)> = Vec::new();
     for (name, over) in &cfg.agents {
-        if (over.like.is_none() && over.config_dir.is_none()) || over.enabled == Some(false) {
+        if over.enabled == Some(false) {
             continue;
         }
-        match home_of(name, over) {
-            Ok(h) if Path::new(&h.dir).exists() && !Path::new(&h.dir).is_dir() => problems.push((
-                name.clone(),
-                format!("config_dir {} is a file, not a folder", h.dir),
-            )),
-            Ok(h) => homes.push((name.clone(), h.base, h.dir)),
-            Err(msg) => problems.push((name.clone(), msg)),
+        if over.like.is_some() || over.config_dir.is_some() {
+            match home_of(name, over) {
+                Ok(h) if Path::new(&h.dir).exists() && !Path::new(&h.dir).is_dir() => problems
+                    .push((
+                        name.clone(),
+                        format!("config_dir {} is a file, not a folder", h.dir),
+                    )),
+                Ok(h) => homes.push((name.clone(), h.base, h.dir)),
+                Err(msg) => problems.push((name.clone(), msg)),
+            }
         }
     }
     let mut seen: Vec<(String, &'static str, String)> = Vec::new();
@@ -579,6 +603,16 @@ pub fn account_problems(
             ));
         } else {
             seen.push((name, base, dir));
+        }
+    }
+    // Last, and only for an agent with nothing else wrong: removing `network` must not be the
+    // advice while a mistake in `like` or `config_dir` makes a codex agent look like another.
+    for (name, over) in &cfg.agents {
+        if over.enabled == Some(false) || problems.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        if let Some(msg) = network_problem(name, over) {
+            problems.push((name.clone(), msg.to_string()));
         }
     }
     problems
@@ -615,6 +649,10 @@ fn apply(agent: &mut Agent, over: &AgentOverride) {
     // `command = []` names nothing to run: a built-in agent keeps its own command.
     if let Some(cmd) = over.command.as_ref().filter(|cmd| !cmd.is_empty()) {
         agent.command = cmd.clone();
+    } else if over.network == Some(false) {
+        for part in agent.command.iter_mut().filter(|part| *part == NETWORK_ON) {
+            *part = NETWORK_OFF.to_string();
+        }
     }
     if let Some(p) = &over.limit_patterns {
         // An empty pattern matches any reply, so it would count every run as a usage limit.
@@ -692,11 +730,18 @@ impl Agent {
     pub fn picking(&self) -> Agent {
         let mut agent = self.clone();
         let base = self.like.as_deref().unwrap_or(&self.name);
+        // With `network = false` it is still the built-in command.
         let own = BUILTINS.iter().find(|b| b.name == base).is_some_and(|b| {
             b.command
                 .iter()
                 .copied()
-                .eq(self.command.iter().map(String::as_str))
+                .eq(self.command.iter().map(|part| {
+                    if part == NETWORK_OFF {
+                        NETWORK_ON
+                    } else {
+                        part
+                    }
+                }))
         });
         if own && let Some((_, cmd)) = PICKERS.iter().find(|(name, _)| *name == base) {
             agent.command = cmd.iter().map(|s| s.to_string()).collect();
@@ -851,6 +896,138 @@ command = ["/bin/echo"]
         // An agent with no restricted mode picks with its own command.
         let grok = agents.iter().find(|a| a.name == "grok").unwrap();
         assert_eq!(grok.picking().command, grok.command);
+    }
+
+    #[test]
+    fn network_false_turns_the_codex_network_off() {
+        let argv = |cfg: &str, name: &str| {
+            let mut agent = find(&all(&cfg_from(cfg)), name);
+            agent.path = None;
+            agent.argv("do it")
+        };
+        let with = |access: &str| {
+            [
+                "codex",
+                "exec",
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                access,
+                "--skip-git-repo-check",
+                "do it",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        let on = with("sandbox_workspace_write.network_access=true");
+        let off = with("sandbox_workspace_write.network_access=false");
+        assert_eq!(argv("", "codex"), on);
+        assert_eq!(argv("[agents.codex]\nnetwork = true\n", "codex"), on);
+        assert_eq!(argv("[agents.codex]\nnetwork = false\n", "codex"), off);
+        assert_eq!(
+            argv("[agents.codex]\nnetwork = false\ncommand = []\n", "codex"),
+            off
+        );
+        let like =
+            "[agents.work]\nlike = \"codex\"\nconfig_dir = \"~/.codex-work\"\nnetwork = false\n";
+        assert_eq!(argv(like, "work"), off);
+        assert_eq!(argv(like, "codex"), on);
+        assert!(problem(&cfg_from(like)).is_empty());
+    }
+
+    #[test]
+    fn the_picker_stays_read_only_with_the_network_off() {
+        let cfg = cfg_from(
+            "[agents.codex]\nnetwork = false\n\
+             [agents.work]\nlike = \"codex\"\nconfig_dir = \"~/.codex-work\"\nnetwork = false\n",
+        );
+        let agents = all(&cfg);
+        for name in ["codex", "work"] {
+            let mut picker = find(&agents, name).picking();
+            picker.path = None;
+            assert_eq!(
+                picker.argv("pick"),
+                [
+                    "codex",
+                    "exec",
+                    "--sandbox",
+                    "read-only",
+                    "--skip-git-repo-check",
+                    "pick"
+                ],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_that_would_be_ignored_is_refused() {
+        for (name, body, expected) in [
+            ("claude", "network = false", "network works only on codex"),
+            (
+                "mine",
+                "command = [\"mine\"]\nnetwork = false",
+                "network works only on codex",
+            ),
+            ("mine", "network = true", "network works only on codex"),
+            (
+                "work",
+                "like = \"claude\"\nconfig_dir = \"~/.claude-work\"\nnetwork = false",
+                "network works only on codex",
+            ),
+            (
+                "codex",
+                "command = [\"codex\", \"exec\"]\nnetwork = false",
+                "network cannot be used with command",
+            ),
+        ] {
+            let cfg = account(name, body);
+            let err = cfg.check_agents().unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("[agents.{name}] {expected}")),
+                "{err}"
+            );
+        }
+        let off = account("claude", "enabled = false\nnetwork = false");
+        assert!(off.check_agents().is_ok());
+    }
+
+    #[test]
+    fn a_like_or_config_dir_problem_is_named_before_the_network_one() {
+        let mut wrong = Vec::new();
+        for (name, body, expected) in [
+            (
+                "work",
+                "like = \"Codex\"\nconfig_dir = \"~/.codex-work\"\nnetwork = false",
+                "like = \"Codex\" is not a built-in agent",
+            ),
+            (
+                "work",
+                "config_dir = \"~/.codex-work\"\nnetwork = false",
+                "config_dir needs `like",
+            ),
+            (
+                "work",
+                "like = \"codex\"\nconfig_dir = \"~/.codex-work\"\ncommand = [\"mine\"]\nnetwork = false",
+                "command cannot be used with like",
+            ),
+        ] {
+            let found = problem(&account(name, body));
+            if found.lines().count() != 1 || !found.starts_with(&format!("{name}: {expected}")) {
+                wrong.push(found);
+            }
+        }
+        // The shared folder is found after every entry was read.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().display();
+        let found = problem(&cfg_from(&format!(
+            "[agents.a]\nlike = \"claude\"\nconfig_dir = '{dir}'\n\
+             [agents.b]\nlike = \"claude\"\nconfig_dir = '{dir}'\nnetwork = false\n"
+        )));
+        if found.lines().count() != 1 || !found.contains("folder a uses too") {
+            wrong.push(found);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
