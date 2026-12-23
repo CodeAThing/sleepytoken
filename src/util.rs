@@ -44,16 +44,15 @@ pub fn shell_path(path: &Path) -> String {
     if !home.as_os_str().is_empty() && path == home {
         return "~".into();
     }
-    let short = tilde(path);
     let plain = |c: char| {
         c.is_ascii_alphanumeric() || "/._-+@%,:=".contains(c) || (cfg!(windows) && c == '\\')
     };
-    let (head, rest) = match short.strip_prefix("~/") {
-        Some(rest) => ("~/", rest),
-        None => ("", short.as_str()),
+    let (head, rest) = match path.strip_prefix(&home) {
+        Ok(rel) if !home.as_os_str().is_empty() => ("~/", rel.display().to_string()),
+        _ => ("", path.display().to_string()),
     };
     if !rest.is_empty() && rest.chars().all(plain) {
-        return short;
+        return format!("{head}{rest}");
     }
     format!("{head}'{}'", rest.replace('\'', "'\\''"))
 }
@@ -814,5 +813,13 @@ mod tests {
     fn cuts() {
         assert_eq!(cut("a  b\nc", 10), "a b c");
         assert_eq!(cut("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn shell_path_quotes_literal_tilde_relative_paths() {
+        assert_eq!(shell_path(Path::new("~/app")), "'~/app'");
+        assert_eq!(shell_path(Path::new("~/my app")), "'~/my app'");
+        assert_eq!(shell_path(Path::new("~/")), "'~/'");
+        assert_eq!(shell_path(Path::new("~")), "'~'");
     }
 }
