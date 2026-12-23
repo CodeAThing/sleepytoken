@@ -296,7 +296,7 @@ pub(crate) fn moved_home(dir: &str, env: impl Fn(&str) -> Option<String>) -> Str
             && (rest.is_empty() || rest.starts_with('/'))
             && let Some(moved) = env(key).filter(|v| !v.trim().is_empty())
         {
-            return format!("{}{rest}", moved.trim_end_matches(['/', '\\']));
+            return format!("{}{rest}", trim_separators(&moved));
         }
     }
     dir.to_string()
@@ -1927,5 +1927,19 @@ stop = "go"
             same_folder_key(&real.to_string_lossy()),
             same_folder_key(&via_dotdot.to_string_lossy())
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[test]
+    fn moved_home_preserves_trailing_backslash_on_unix() {
+        let got = moved_home("~/.claude/projects", |k| {
+            (k == "CLAUDE_CONFIG_DIR").then(|| "/work/claude\\".into())
+        });
+        assert_eq!(got, "/work/claude\\/projects");
+        let got_slash = moved_home("~/.claude/projects", |k| {
+            (k == "CLAUDE_CONFIG_DIR").then(|| "/work/claude/".into())
+        });
+        assert_eq!(got_slash, "/work/claude/projects");
     }
 }
