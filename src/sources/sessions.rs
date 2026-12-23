@@ -944,6 +944,7 @@ mod tests {
             }],
             usage: crate::agents::UsageKind::None,
             reserve_percent: None,
+            weekly_reserve_percent: None,
             daily_requests: None,
             path: None,
             like: None,

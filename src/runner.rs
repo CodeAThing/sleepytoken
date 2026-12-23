@@ -333,6 +333,7 @@ mod unix_tests {
             like: None,
             env: Vec::new(),
             reserve_percent: None,
+            weekly_reserve_percent: None,
             daily_requests: None,
         };
         let outcome = invoke(
@@ -367,6 +368,7 @@ mod unix_tests {
             like: None,
             env: vec![("CLAUDE_CONFIG_DIR".into(), "/home/me/.claude-work".into())],
             reserve_percent: None,
+            weekly_reserve_percent: None,
             daily_requests: None,
         };
         let outcome = invoke(
@@ -538,6 +540,7 @@ mod windows_tests {
             like: None,
             env: Vec::new(),
             reserve_percent: None,
+            weekly_reserve_percent: None,
             daily_requests: None,
         }
     }

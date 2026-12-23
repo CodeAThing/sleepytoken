@@ -147,6 +147,11 @@ Where a budget is readable, sleepytoken plans with it: an agent already at its l
 reset, and the picker runs on the agent with the most left. Where it is not, the agent runs until it
 says stop. Either way, a limit message ends that agent's turn, its task goes back in the queue with
 its notes, and the agent comes back when its window resets, if that is before your wake time.
+`reserve_percent` holds an agent back by its 5-hour window, or by the week when that is all it
+reports; `weekly_reserve_percent` holds it back by the week whatever the 5-hour window says.
+For `agy` that is the week of the one model group sleepytoken reads: `--model` in `command` picks
+it, else it is the group with the least left in any window. `--reserve` does not change the weekly
+reserve.
 
 ### Where the ideas come from
 
@@ -270,6 +275,7 @@ daily_requests = 1000           # or give Gemini your account's daily request li
 
 [agents.codex]
 reserve_percent = 20            # keep 20% for the morning (agents with usage; 0 = off)
+weekly_reserve_percent = 30     # also hold back at 30% of the week left (Codex and agy; 0 = off)
 
 [handoff]                       # off unless asked for
 drafts = true                   # a task may write ISSUE_COMMENT.md, posted only by `sleepytoken post --yes`
@@ -289,7 +295,7 @@ like = "claude"                 # or "codex"
 config_dir = "~/.claude-work"   # set as CLAUDE_CONFIG_DIR (CODEX_HOME for codex); sign in once with it set
 ```
 
-The entry keeps the built-in command, with its disallowed tools, its limit patterns and its usage reading, and reads sessions and limit resets from `config_dir` only. `limit_patterns`, `reserve_percent` and `enabled` work as for any agent. A non-empty `command` or `sessions` is refused together with `like` (an empty one keeps the built-in value, as for any built-in agent), so the safety list cannot be dropped by accident: write a whole `[agents.<name>]` with `command` instead if you need your own. Only `claude` and `codex` have a home folder variable, so `like` names one of them. An unknown `like`, a missing `config_dir`, or a folder another agent already uses (two accounts would share their usage) stops `run` and `sleepytoken config` with a message; a folder that does not exist yet is marked `(config_dir not found)`. The account's sessions are mined for ideas like any agent's; `sources.skip = ["claude-work"]` leaves them out.
+The entry keeps the built-in command, with its disallowed tools, its limit patterns and its usage reading, and reads sessions and limit resets from `config_dir` only. `limit_patterns`, `reserve_percent`, `weekly_reserve_percent` and `enabled` work as for any agent. A non-empty `command` or `sessions` is refused together with `like` (an empty one keeps the built-in value, as for any built-in agent), so the safety list cannot be dropped by accident: write a whole `[agents.<name>]` with `command` instead if you need your own. Only `claude` and `codex` have a home folder variable, so `like` names one of them. An unknown `like`, a missing `config_dir`, or a folder another agent already uses (two accounts would share their usage) stops `run` and `sleepytoken config` with a message; a folder that does not exist yet is marked `(config_dir not found)`. The account's sessions are mined for ideas like any agent's; `sources.skip = ["claude-work"]` leaves them out.
 
 sleepytoken keeps these files in `~/.sleepytoken`:
 
