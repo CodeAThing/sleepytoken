@@ -155,6 +155,13 @@ pub fn show(e: &Event) {
             ui::red(&format!("✗ {}", e.msg))
         ),
         "idle" => safe_println!("{at} {} {}", who(&e.agent), ui::dim(&e.msg)),
+        "ask" => safe_println!(
+            "{at} {} {} {} {}",
+            who(&e.agent),
+            ui::amber("? waits for your answer"),
+            ui::dim(&format!("· {} ·", e.task)),
+            e.msg
+        ),
         "end" | "empty" => {
             safe_println!();
             safe_println!("{}", closing(&e.kind, &e.msg));

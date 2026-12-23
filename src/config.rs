@@ -21,6 +21,20 @@ pub struct Config {
     pub notify_url: Option<String>,
     pub sources: Sources,
     pub agents: BTreeMap<String, AgentOverride>,
+    pub handoff: Handoff,
+}
+
+/// What an unattended run may leave for the user to finish, off unless asked for:
+/// a drafted issue comment, and a question it would not decide alone.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Handoff {
+    /// The agent may write `ISSUE_COMMENT.md`: the comment it would post on the task's issue.
+    /// It is only ever a draft; `sleepytoken post` is what posts it, and it does not run at night.
+    pub drafts: bool,
+    /// The agent may write `QUESTIONS.md`: a decision it will not make alone. A question marked
+    /// blocking stops its task until the user answers it.
+    pub questions: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]

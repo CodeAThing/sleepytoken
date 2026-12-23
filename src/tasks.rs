@@ -60,7 +60,8 @@ pub enum Phase {
 
 impl Task {
     /// Where sleepytoken keeps its own state files (`TASK.md`, `GRILL.md`, `SPEC.md`,
-    /// `NOTES.md`, `DONE.md`). For a fix running inside a user's repository worktree, they
+    /// `NOTES.md`, `DONE.md`, and the opt-in `QUESTIONS.md` and `ISSUE_COMMENT.md`). For a fix
+    /// running inside a user's repository worktree, they
     /// live under `.sleepytoken/` so they never clash with files the repository tracks or
     /// add common filenames to `.git/info/exclude` (#445, #446).
     pub fn state_dir(&self) -> PathBuf {
@@ -88,6 +89,29 @@ impl Task {
     pub fn finished(&self) -> bool {
         self.state_file("DONE.md").is_file()
     }
+
+    pub fn questions_path(&self) -> PathBuf {
+        self.state_file(crate::questions::FILE)
+    }
+
+    /// The questions this task left for the user, or why the file it left cannot be read.
+    pub fn questions(&self) -> std::result::Result<Vec<crate::questions::Question>, String> {
+        crate::questions::read(&self.questions_path())
+    }
+
+    /// Why this task has to wait for the user before another run: a blocking question nobody
+    /// has answered, or a `QUESTIONS.md` this reader cannot place. A file it cannot read stops
+    /// the task too: a queue that silently drops a question is worse than one that asks.
+    pub fn waiting_on_user(&self) -> Option<String> {
+        if !self.questions_path().is_file() {
+            return None;
+        }
+        match self.questions() {
+            Ok(list) => crate::questions::blocking_open(&list)
+                .map(|q| format!("{} is blocking and unanswered", q.id)),
+            Err(err) => Some(format!("cannot read it: {err}")),
+        }
+    }
 }
 
 /// Locate a task folder's `TASK.md`, checking `.sleepytoken/TASK.md` (fix worktrees) first
@@ -99,6 +123,12 @@ pub fn find_task_md(dir: &Path) -> Option<PathBuf> {
     }
     let root = dir.join("TASK.md");
     root.is_file().then_some(root)
+}
+
+/// The folder a task keeps its own files in, from a folder a person names: the one holding its
+/// `TASK.md`, which is `.sleepytoken/TASK.md` for a fix worktree.
+pub fn state_dir_at(dir: &Path) -> Option<PathBuf> {
+    find_task_md(dir).and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
 pub fn parse_picks(output: &str) -> Vec<Pick> {
