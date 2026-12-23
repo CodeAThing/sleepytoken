@@ -178,7 +178,7 @@ pub fn redact(text: &str) -> String {
     static CURL_USER: OnceLock<Option<Regex>> = OnceLock::new();
     let curl_user = CURL_USER.get_or_init(|| {
         Regex::new(
-            r#"(^|\s)(-u|--user)(\s+|=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\\[^\n]|[^\s"';|\\]+)+)"#,
+            r#"(^|\s)(-u|--user)(\s+|=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\\[^\n]|[^\s"';|&\\]+)+)"#,
         )
         .ok()
     });
@@ -339,10 +339,21 @@ fn command_start(text: &str) -> usize {
     // Whether the quote at `i` starts a quoted part: it closes on the same line.
     let opens = |i: usize| {
         let q = bytes[i];
-        (q == b'"' || !is_contraction(text, i))
-            && text[i + 1..]
-                .find([q as char, '\n'])
-                .is_some_and(|j| bytes[i + 1 + j] == q)
+        if q == b'\'' && is_contraction(text, i) {
+            return false;
+        }
+        let mut k = i + 1;
+        while k < bytes.len() && bytes[k] != b'\n' {
+            if q == b'"' && bytes[k] == b'\\' && k + 1 < bytes.len() {
+                k += 2;
+                continue;
+            }
+            if bytes[k] == q {
+                return true;
+            }
+            k += 1;
+        }
+        false
     };
     let mut start = 0;
     let mut quote = None;
@@ -1334,5 +1345,17 @@ mod tests {
         let ranked = rank(items, 10, &done);
         assert_eq!(ranked.len(), 1);
         assert!(ranked[0].text.contains("usage limits"));
+    }
+
+    #[test]
+    fn curl_redaction_stops_at_ampersand_and_ignores_escaped_quotes_in_unclosed_string() {
+        assert_eq!(
+            redact("curl -u admin:pw&&echo ready"),
+            "curl -u admin:[redacted]&&echo ready"
+        );
+        assert_eq!(
+            redact(r#"curl -d "unclosed \" ; docker run -u 1000:1000 alpine"#),
+            r#"curl -d "unclosed \" ; docker run -u 1000:1000 alpine"#
+        );
     }
 }
