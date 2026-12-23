@@ -796,8 +796,12 @@ pub(super) fn is_archive_dir(e: &walkdir::DirEntry) -> bool {
 
 /// Every regular `.org` file under the org folders (a folder may also be a single file).
 pub fn org(cfg: &Config) -> (Vec<Item>, usize) {
+    let exclusions = super::excluded_paths(cfg);
     let mut files = Vec::new();
     for dir in org_dirs(cfg) {
+        if super::excluded(&dir, &exclusions) {
+            continue;
+        }
         // Within one folder, a subfolder reached through several symlinks is walked at its
         // shallowest depth so reaching it first at MAX_DEPTH does not hide its children.
         let mut visited: std::collections::HashMap<PathBuf, usize> =
@@ -812,6 +816,9 @@ pub fn org(cfg: &Config) -> (Vec<Item>, usize) {
             .sort_by_file_name()
             .into_iter()
             .filter_entry(|e| {
+                if super::excluded(e.path(), &exclusions) {
+                    return false;
+                }
                 let name = e.file_name().to_string_lossy();
                 // The graph itself can be named logseq too. Only its internal folder holds backups.
                 if name == "logseq"
@@ -875,6 +882,60 @@ pub fn org(cfg: &Config) -> (Vec<Item>, usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn configured_exclusions_skip_org_files_and_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("Private")).unwrap();
+        std::fs::create_dir(root.join("Privateer")).unwrap();
+        for file in ["Private/secret.org", "Privateer/kept.org"] {
+            std::fs::write(root.join(file), "* TODO Write a useful note for tomorrow\n").unwrap();
+        }
+        let mut cfg = Config::default();
+        cfg.sources.org.push(root.display().to_string());
+        cfg.sources
+            .exclude
+            .push(root.join("Private").display().to_string());
+        assert_eq!(org(&cfg).1, 1);
+        cfg.sources.exclude.clear();
+        assert_eq!(org(&cfg).1, 2);
+        cfg.sources
+            .exclude
+            .push(root.join("Private/secret.org").display().to_string());
+        cfg.sources
+            .org
+            .push(root.join("Private/secret.org").display().to_string());
+        assert_eq!(org(&cfg).1, 1);
+        cfg.sources.exclude = vec![root.join("Private").display().to_string()];
+        cfg.sources.org = vec![root.join("Private").display().to_string()];
+        assert_eq!(org(&cfg).1, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_exclusions_follow_org_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let private = root.join("private");
+        let notes = root.join("notes");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(
+            private.join("secret.org"),
+            "* TODO Write a useful note for tomorrow\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&private, notes.join("alias")).unwrap();
+        std::os::unix::fs::symlink(&private, root.join("excluded-link")).unwrap();
+        let mut cfg = Config::default();
+        cfg.sources.org.push(notes.display().to_string());
+        cfg.sources
+            .exclude
+            .push(root.join("excluded-link").display().to_string());
+        assert_eq!(org(&cfg).1, 0);
+        cfg.sources.org = vec![notes.join("alias").display().to_string()];
+        assert_eq!(org(&cfg).1, 0);
+    }
     /// A date `n` days back, so stamps stay recent whenever the tests run.
     fn ago(n: i64) -> String {
         (Local::now() - chrono::Duration::days(n))

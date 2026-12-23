@@ -51,6 +51,7 @@ pub struct Sources {
     pub skip: Vec<String>,
     pub markdown: Vec<String>,
     pub org: Vec<String>,
+    pub exclude: Vec<String>,
     pub repos: Vec<String>,
 }
 
