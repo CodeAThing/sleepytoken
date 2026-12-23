@@ -855,15 +855,24 @@ fn without_footnotes(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     };
     let mut kept = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(tick) = rest.find('`') {
-        let (prose, code) = rest.split_at(tick);
-        let (span, after) = code.split_at(code_span_len(code));
-        kept.push_str(&re.replace_all(prose, ""));
-        kept.push_str(span);
-        rest = after;
+    let (mut prose, mut at) = (0, 0);
+    while let Some(i) = text[at..].find(['`', '\\']) {
+        at += i;
+        // An escaped backtick opens no code span, as in `comment_opener`.
+        if let Some(escaped) = text[at..].strip_prefix('\\') {
+            at += if escaped.starts_with(['`', '\\']) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        let end = at + code_span_len(&text[at..]);
+        kept.push_str(&re.replace_all(&text[prose..at], ""));
+        kept.push_str(&text[at..end]);
+        (prose, at) = (end, end);
     }
-    kept.push_str(&re.replace_all(rest, ""));
+    kept.push_str(&re.replace_all(&text[prose..], ""));
     Cow::Owned(kept)
 }
 
@@ -1508,7 +1517,7 @@ mod tests {
         );
 
         // In a code span `[^...]` is a character class, not a footnote.
-        let body = "- [ ] Support negated classes like `[^a-z]` in the glob matcher[^glob]\n- [ ] Explain ``[^0-9]`` and `[^abc]`[^1] on the regex page\n- [ ] Close the ` tick left open in the changelog[^2]\n";
+        let body = "- [ ] Support negated classes like `[^a-z]` in the glob matcher[^glob]\n- [ ] Explain ``[^0-9]`` and `[^abc]`[^1] on the regex page\n- [ ] Close the ` tick left open in the changelog[^2]\n- [ ] Document \\`matcher[^glob]\\` as plain text\n";
         let items = lines_with_ideas(body, "markdown", "regex.md", Local::now(), None);
         let texts: Vec<_> = items.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(
@@ -1517,6 +1526,7 @@ mod tests {
                 "Support negated classes like `[^a-z]` in the glob matcher",
                 "Explain ``[^0-9]`` and `[^abc]` on the regex page",
                 "Close the ` tick left open in the changelog",
+                "Document \\`matcher\\` as plain text",
             ]
         );
 
