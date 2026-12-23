@@ -47,6 +47,10 @@ pub fn invoke(
     let Some((bin, args)) = argv.split_first() else {
         return Outcome::Failed("empty command".into());
     };
+    let now = Local::now();
+    if now >= deadline || stopped() {
+        return Outcome::Timeout(now);
+    }
     let start_len = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
@@ -492,6 +496,38 @@ mod unix_tests {
         assert_eq!(
             run("echo oom; kill -KILL $$"),
             Outcome::Failed("killed by signal 9: oom".into())
+        );
+    }
+
+    #[test]
+    fn expired_deadline_returns_timeout_without_spawning_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran.txt");
+        let log = tmp.path().join("log.txt");
+        let mut agent = crate::agents::all(&crate::config::Config::default())
+            .into_iter()
+            .next()
+            .unwrap();
+        agent.command = vec![
+            "sh".into(),
+            "-c".into(),
+            format!("touch '{}' && exit 0", marker.display()),
+        ];
+        agent.path = None;
+        let past = Local::now() - chrono::Duration::seconds(10);
+        let outcome = invoke(
+            &agent,
+            &Matcher::new(&[]),
+            "ignored",
+            tmp.path(),
+            &log,
+            past,
+            &mut || TickAction::Continue,
+        );
+        assert!(matches!(outcome, Outcome::Timeout(_)), "got {outcome:?}");
+        assert!(
+            !marker.exists(),
+            "child process must not be spawned past deadline"
         );
     }
 }
