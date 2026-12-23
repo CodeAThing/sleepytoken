@@ -178,7 +178,7 @@ pub fn redact(text: &str) -> String {
     static CURL_USER: OnceLock<Option<Regex>> = OnceLock::new();
     let curl_user = CURL_USER.get_or_init(|| {
         Regex::new(
-            r#"(^|\s)(-u|--user)(\s+|=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\\[^\n]|[^\s"';|&\\]+)+)"#,
+            r#"(^|\s)(-u|--user)(\s+|=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\\[^\n]|[^\s"';|&\\]+|&[^\s"';|&\\])+)"#,
         )
         .ok()
     });
@@ -1368,6 +1368,7 @@ mod tests {
         assert_eq!(
             redact("Forgot password: add a reset link"),
             "Forgot password: add a reset link"
+        );
     }
 
     #[test]
@@ -1375,6 +1376,10 @@ mod tests {
         assert_eq!(
             redact("curl -u admin:pw&&echo ready"),
             "curl -u admin:[redacted]&&echo ready"
+        );
+        assert_eq!(
+            redact("curl -u admin:S3cr&tP4ss https://x/"),
+            "curl -u admin:[redacted] https://x/"
         );
         assert_eq!(
             redact(r#"curl -d "unclosed \" ; docker run -u 1000:1000 alpine"#),

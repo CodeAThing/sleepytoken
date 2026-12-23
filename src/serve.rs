@@ -176,6 +176,7 @@ fn open_page(url: &str) {
 }
 
 fn serve_connection(mut stream: TcpStream, page: &Page, busy: bool) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let (response, head_only) = if busy {
@@ -502,6 +503,9 @@ fn pin(page: &Page, req: &Request) -> Response {
     };
     let repo = body.get("repo").and_then(|r| r.as_str());
     let _ = page;
+    if crate::night::running_marker().is_file() {
+        return Response::error(403, "a night is running: pin from the terminal");
+    }
     match crate::pin_from_page(text, repo) {
         Ok(crate::PinOutcome::Added(line)) => Response::json(
             200,

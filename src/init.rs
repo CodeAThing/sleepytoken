@@ -227,8 +227,8 @@ fn resolve_symlink_target(path: &Path) -> Result<PathBuf> {
         if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
             return Ok(cur);
         }
-        let to = std::fs::read_link(&cur)
-            .with_context(|| format!("reading link {}", cur.display()))?;
+        let to =
+            std::fs::read_link(&cur).with_context(|| format!("reading link {}", cur.display()))?;
         cur = if to.is_absolute() {
             to
         } else {
@@ -278,8 +278,7 @@ fn write_config_file(path: &Path, rendered: &str, force: bool) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("creating {}", parent.display()))?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
         ".sleepytoken-config-{}-{seq}.tmp",
@@ -1467,7 +1466,12 @@ limit_patterns = ["", "out of tokens"]
         // Without --force, run_init rejects the dangling symlink upfront.
         assert!(run_init(&link1, true, false).is_err());
         write_config_file(&link1, "ok = 1\n", true).unwrap();
-        assert!(std::fs::symlink_metadata(&link1).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link1)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read_to_string(&nested_target).unwrap(), "ok = 1\n");
 
         // 2. Broken symlink chain: config2.toml -> mid.toml -> real.toml.
@@ -1477,8 +1481,18 @@ limit_patterns = ["", "out of tokens"]
         std::os::unix::fs::symlink(&real, &mid).unwrap();
         std::os::unix::fs::symlink(&mid, &link2).unwrap();
         write_config_file(&link2, "ok = 2\n", true).unwrap();
-        assert!(std::fs::symlink_metadata(&link2).unwrap().file_type().is_symlink());
-        assert!(std::fs::symlink_metadata(&mid).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link2)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(&mid)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "ok = 2\n");
     }
 }

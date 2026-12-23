@@ -1912,7 +1912,6 @@ stop = "go"
         assert!(agent.argv("true").is_empty());
     }
 
-    #[test]
     #[cfg(unix)]
     #[test]
     fn same_folder_key_resolves_symlink_after_lexical_parent_folding() {
@@ -1929,7 +1928,6 @@ stop = "go"
         );
     }
 
-    #[test]
     #[cfg(unix)]
     #[test]
     fn moved_home_preserves_trailing_backslash_on_unix() {

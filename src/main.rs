@@ -673,6 +673,9 @@ fn real_main(cli: Cli) -> Result<()> {
                 ui::step("nothing was posted: run it again with --yes to post this");
                 return Ok(());
             }
+            if std::env::var_os("SLEEPYTOKEN").is_some() {
+                bail!("a run cannot post: a comment is posted by a person");
+            }
             let marker = night::running_marker();
             if marker.is_file() {
                 bail!(
