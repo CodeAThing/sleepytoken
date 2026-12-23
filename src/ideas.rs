@@ -307,13 +307,12 @@ fn starts_a_sentence(matched: &str, after: &str) -> bool {
         return false;
     };
     let name = name
-        .trim_end_matches(['"', '\'', ' ', '\t'])
+        .trim_end_matches([' ', '\t'])
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '"' | '\''))
         .to_ascii_lowercase();
     let word = value.trim_start_matches([' ', '\t']);
     let next = after.trim_start_matches([' ', '\t']);
-    ["password", "token", "pwd", "pass"]
-        .iter()
-        .any(|key| name.ends_with(key))
+    matches!(name.as_str(), "password" | "token" | "pwd" | "pass")
         && word.len() < value.len()
         && !word.is_empty()
         && word.bytes().all(|b| b.is_ascii_lowercase())
@@ -1334,5 +1333,30 @@ mod tests {
         let ranked = rank(items, 10, &done);
         assert_eq!(ranked.len(), 1);
         assert!(ranked[0].text.contains("usage limits"));
+    }
+
+    #[test]
+    fn redact_hides_prefixed_quoted_and_flag_secrets_before_prose_words() {
+        for input in [
+            "Move MYSQL_PWD: swordfish into the vault",
+            "Move DB_PASS: swordfish into the vault",
+            r#"Remove "password": swordfish from staging"#,
+            "run --pass: swordfish now",
+        ] {
+            let redacted = redact(input);
+            assert!(
+                !redacted.contains("swordfish"),
+                "secret leaked in {input:?} -> {redacted:?}"
+            );
+            assert!(
+                redacted.contains("[redacted]"),
+                "expected [redacted] in {input:?} -> {redacted:?}"
+            );
+        }
+        // Plain prose headings remain untouched.
+        assert_eq!(
+            redact("Forgot password: add a reset link"),
+            "Forgot password: add a reset link"
+        );
     }
 }
