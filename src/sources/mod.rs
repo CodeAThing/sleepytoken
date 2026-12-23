@@ -730,25 +730,9 @@ fn without_task_signs(text: &str) -> Cow<'_, str> {
         // A field-shaped example inside a code span is content, not metadata:
         // "Document `[due:: tomorrow]` syntax" keeps its example.
         if c == '`' {
-            let ticks = rest.bytes().take_while(|b| *b == b'`').count();
-            let body = &rest[ticks..];
-            let mut scan = body;
-            let mut span_len = None;
-            while let Some(i) = scan.find('`') {
-                let run = scan[i..].bytes().take_while(|b| *b == b'`').count();
-                if run == ticks {
-                    span_len = Some(ticks + (body.len() - scan.len()) + i + run);
-                    break;
-                }
-                scan = &scan[i + run..];
-            }
-            if let Some(n) = span_len {
-                kept.push_str(&rest[..n]);
-                rest = &rest[n..];
-            } else {
-                kept.push_str(&rest[..ticks]);
-                rest = &rest[ticks..];
-            }
+            let (span, after) = rest.split_at(code_span_len(rest));
+            kept.push_str(span);
+            rest = after;
             continue;
         }
         let dropped = if PRIORITY_SIGNS.contains(&c) {
@@ -841,16 +825,46 @@ fn non_continuation_line(line: &str) -> bool {
     false
 }
 
-/// Remove inline Markdown footnote references like `[^crdt]` or `[^1]` (and leading spaces).
+/// The length of the code span at the start of `text`, or of its backticks alone when no run of
+/// the same length closes it.
+fn code_span_len(text: &str) -> usize {
+    let run_len = |s: &str| s.bytes().take_while(|b| *b == b'`').count();
+    let ticks = run_len(text);
+    let mut at = ticks;
+    while let Some(i) = text[at..].find('`') {
+        let run = run_len(&text[at + i..]);
+        at += i + run;
+        if run == ticks {
+            return at;
+        }
+    }
+    ticks
+}
+
+/// Remove inline Markdown footnote references like `[^crdt]` or `[^1]` (and leading spaces). In a
+/// code span the same characters are content, like the character class in `` `[^a-z]` ``.
 fn without_footnotes(text: &str) -> Cow<'_, str> {
     static FOOTNOTE_REF: OnceLock<Option<Regex>> = OnceLock::new();
     if !text.contains("[^") {
         return Cow::Borrowed(text);
     }
-    FOOTNOTE_REF
+    let Some(re) = FOOTNOTE_REF
         .get_or_init(|| Regex::new(r"[ \t]*\[\^[A-Za-z0-9_-]+\]").ok())
         .as_ref()
-        .map_or(Cow::Borrowed(text), |re| re.replace_all(text, ""))
+    else {
+        return Cow::Borrowed(text);
+    };
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(tick) = rest.find('`') {
+        let (prose, code) = rest.split_at(tick);
+        let (span, after) = code.split_at(code_span_len(code));
+        kept.push_str(&re.replace_all(prose, ""));
+        kept.push_str(span);
+        rest = after;
+    }
+    kept.push_str(&re.replace_all(rest, ""));
+    Cow::Owned(kept)
 }
 
 /// A Logseq block property line, like `id:: 6571a2b3-...` or `collapsed:: true`: a name of
@@ -1490,6 +1504,19 @@ mod tests {
                 "Fix the cropped logo on the pricing page",
                 "Read the paper on CRDT text editing",
                 "Compare the two sync engines for the notes app",
+            ]
+        );
+
+        // In a code span `[^...]` is a character class, not a footnote.
+        let body = "- [ ] Support negated classes like `[^a-z]` in the glob matcher[^glob]\n- [ ] Explain ``[^0-9]`` and `[^abc]`[^1] on the regex page\n- [ ] Close the ` tick left open in the changelog[^2]\n";
+        let items = lines_with_ideas(body, "markdown", "regex.md", Local::now(), None);
+        let texts: Vec<_> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Support negated classes like `[^a-z]` in the glob matcher",
+                "Explain ``[^0-9]`` and `[^abc]` on the regex page",
+                "Close the ` tick left open in the changelog",
             ]
         );
 
