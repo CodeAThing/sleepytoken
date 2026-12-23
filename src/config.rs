@@ -66,6 +66,9 @@ pub struct AgentOverride {
     /// `false` runs the built-in Codex command without network access for its shell commands.
     /// Only for codex and `like = "codex"`, without a `command`.
     pub network: Option<bool>,
+    /// `true` runs the built-in Claude command in Claude Code's sandbox, with reads and writes
+    /// outside the task folder blocked. Only for claude and `like = "claude"`, without a `command`.
+    pub sandbox: Option<bool>,
 }
 
 impl Config {
@@ -97,7 +100,8 @@ impl Config {
 
     /// Every `like` and `config_dir` must name an account sleepytoken can run: a built-in agent
     /// with a home variable, a folder of its own, and no `command` that would drop the built-in
-    /// safety list. `network` must be on an agent that runs the built-in Codex command.
+    /// safety list. `network` must be on an agent that runs the built-in Codex command, and
+    /// `sandbox` on one that runs the built-in Claude command.
     pub fn check_agents(&self) -> Result<()> {
         if let Some((name, msg)) = crate::agents::account_problems(self, |k| std::env::var(k).ok())
             .into_iter()

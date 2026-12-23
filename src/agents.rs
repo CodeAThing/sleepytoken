@@ -51,6 +51,14 @@ struct Builtin {
 const NETWORK_ON: &str = "sandbox_workspace_write.network_access=true";
 const NETWORK_OFF: &str = "sandbox_workspace_write.network_access=false";
 
+/// What `sandbox = true` adds to the built-in Claude commands, right after `claude`. The sandbox
+/// holds shell commands only, so the two `permissions` keys hold the file tools. `filesystem` is
+/// there because `disabled` in the user's own settings would open every file to shell commands.
+const SANDBOX: [&str; 2] = [
+    "--settings",
+    r#"{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"filesystem":{"disabled":false}},"permissions":{"blockReadsOutsideWorkingDirectories":true,"blockWritesOutsideWorkingDirectories":true}}"#,
+];
+
 const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "claude",
@@ -545,7 +553,22 @@ fn network_problem(name: &str, over: &AgentOverride) -> Option<&'static str> {
     }
 }
 
-/// What is wrong with the account settings (`like`, `config_dir`) and `network` of the enabled
+/// What is wrong with `sandbox` of `[agents.<name>]`: it changes the built-in Claude command
+/// only, and a safety setting that does nothing must not pass in silence.
+fn sandbox_problem(name: &str, over: &AgentOverride) -> Option<&'static str> {
+    over.sandbox?;
+    if over.like.as_deref().map_or(name, str::trim) != "claude" {
+        Some("sandbox works only on claude and on an agent with like = \"claude\": remove it")
+    } else if over.command.as_ref().is_some_and(|cmd| !cmd.is_empty()) {
+        Some(
+            "sandbox cannot be used with command: it changes the built-in claude command only. Remove command, or remove sandbox and set it in your command",
+        )
+    } else {
+        None
+    }
+}
+
+/// What is wrong with the account settings (`like`, `config_dir`), `network` and `sandbox` of the enabled
 /// agents in the config, as `(agent, message)`. An agent with a message here is left out of the night.
 /// `env` reads the variables that move the files of the built-in agents.
 pub fn account_problems(
@@ -615,6 +638,16 @@ pub fn account_problems(
             problems.push((name.clone(), msg.to_string()));
         }
     }
+    // Only for an agent with no other problem: removing `sandbox` must not be the advice while a
+    // mistake in `like` makes a claude agent look like another.
+    for (name, over) in &cfg.agents {
+        if over.enabled != Some(false)
+            && !problems.iter().any(|(n, _)| n == name)
+            && let Some(msg) = sandbox_problem(name, over)
+        {
+            problems.push((name.clone(), msg.to_string()));
+        }
+    }
     problems
 }
 
@@ -653,6 +686,9 @@ fn apply(agent: &mut Agent, over: &AgentOverride) {
         for part in agent.command.iter_mut().filter(|part| *part == NETWORK_ON) {
             *part = NETWORK_OFF.to_string();
         }
+    }
+    if over.sandbox == Some(true) && sandbox_problem(&agent.name, over).is_none() {
+        agent.command.splice(1..1, SANDBOX.map(String::from));
     }
     if let Some(p) = &over.limit_patterns {
         // An empty pattern matches any reply, so it would count every run as a usage limit.
@@ -726,25 +762,31 @@ const PICKERS: &[(&str, &[&str])] = &[
 impl Agent {
     /// The agent as it runs to pick work: a built-in agent that runs its own command picks with
     /// the restricted one in `PICKERS`. A command from the config is used as it is, since only
-    /// its owner knows what it allows.
+    /// its owner knows what it allows. `sandbox = true` holds the picker too: its Read tool could
+    /// open any file otherwise.
     pub fn picking(&self) -> Agent {
         let mut agent = self.clone();
         let base = self.like.as_deref().unwrap_or(&self.name);
         // With `network = false` it is still the built-in command.
-        let own = BUILTINS.iter().find(|b| b.name == base).is_some_and(|b| {
-            b.command
-                .iter()
-                .copied()
-                .eq(self.command.iter().map(|part| {
-                    if part == NETWORK_OFF {
-                        NETWORK_ON
-                    } else {
-                        part
-                    }
-                }))
-        });
+        let sandboxed = self.command.get(1..3).is_some_and(|part| *part == SANDBOX);
+        let own = sandboxed
+            || BUILTINS.iter().find(|b| b.name == base).is_some_and(|b| {
+                b.command
+                    .iter()
+                    .copied()
+                    .eq(self.command.iter().map(|part| {
+                        if part == NETWORK_OFF {
+                            NETWORK_ON
+                        } else {
+                            part
+                        }
+                    }))
+            });
         if own && let Some((_, cmd)) = PICKERS.iter().find(|(name, _)| *name == base) {
             agent.command = cmd.iter().map(|s| s.to_string()).collect();
+            if sandboxed {
+                agent.command.splice(1..1, SANDBOX.map(String::from));
+            }
         }
         agent
     }
@@ -896,6 +938,173 @@ command = ["/bin/echo"]
         // An agent with no restricted mode picks with its own command.
         let grok = agents.iter().find(|a| a.name == "grok").unwrap();
         assert_eq!(grok.picking().command, grok.command);
+    }
+
+    const SANDBOX_JSON: &str = r#"{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false,"filesystem":{"disabled":false}},"permissions":{"blockReadsOutsideWorkingDirectories":true,"blockWritesOutsideWorkingDirectories":true}}"#;
+
+    #[test]
+    fn sandbox_true_adds_the_settings_to_the_claude_command() {
+        let argv = |cfg: &str, name: &str| {
+            let mut agent = find(&all(&cfg_from(cfg)), name);
+            agent.path = None;
+            agent.argv("do it")
+        };
+        let off = [
+            "claude",
+            "-p",
+            "do it",
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            "Bash",
+            "Read",
+            "Edit",
+            "Write",
+            "Glob",
+            "Grep",
+            "WebSearch",
+            "WebFetch",
+            "TodoWrite",
+            "--disallowedTools",
+            "Bash(git push:*)",
+            "Bash(gh:*)",
+            "Bash(npm publish:*)",
+            "Bash(cargo publish:*)",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut on = off.clone();
+        on.splice(1..1, ["--settings", SANDBOX_JSON].map(String::from));
+        assert_eq!(argv("", "claude"), off);
+        assert_eq!(argv("[agents.claude]\nsandbox = false\n", "claude"), off);
+        assert_eq!(argv("[agents.claude]\nsandbox = true\n", "claude"), on);
+        assert_eq!(
+            argv("[agents.claude]\nsandbox = true\ncommand = []\n", "claude"),
+            on
+        );
+        let like =
+            "[agents.work]\nlike = \"claude\"\nconfig_dir = \"~/.claude-work\"\nsandbox = true\n";
+        assert_eq!(argv(like, "work"), on);
+        assert_eq!(argv(like, "claude"), off);
+        assert!(problem(&cfg_from(like)).is_empty());
+    }
+
+    #[test]
+    fn the_sandbox_settings_are_json_with_every_key() {
+        let settings: serde_json::Value = serde_json::from_str(SANDBOX[1]).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "sandbox": {
+                    "enabled": true,
+                    "failIfUnavailable": true,
+                    "allowUnsandboxedCommands": false,
+                    "filesystem": { "disabled": false },
+                },
+                "permissions": {
+                    "blockReadsOutsideWorkingDirectories": true,
+                    "blockWritesOutsideWorkingDirectories": true,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn the_picker_stays_read_only_in_the_sandbox() {
+        let cfg = cfg_from(
+            "[agents.claude]\nsandbox = true\n\
+             [agents.work]\nlike = \"claude\"\nconfig_dir = \"~/.claude-work\"\nsandbox = true\n",
+        );
+        let agents = all(&cfg);
+        for name in ["claude", "work"] {
+            let mut picker = find(&agents, name).picking();
+            picker.path = None;
+            assert_eq!(
+                picker.argv("pick"),
+                [
+                    "claude",
+                    "--settings",
+                    SANDBOX_JSON,
+                    "-p",
+                    "pick",
+                    "--permission-mode",
+                    "default",
+                    "--strict-mcp-config",
+                    "--disallowedTools",
+                    "Bash",
+                    "Edit",
+                    "Write",
+                    "NotebookEdit",
+                    "WebFetch",
+                    "WebSearch",
+                ],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_that_would_be_ignored_is_refused() {
+        for (name, body, expected) in [
+            ("codex", "sandbox = true", "sandbox works only on claude"),
+            ("codex", "sandbox = false", "sandbox works only on claude"),
+            ("mine", "sandbox = true", "sandbox works only on claude"),
+            (
+                "mine",
+                "command = [\"mine\"]\nsandbox = true",
+                "sandbox works only on claude",
+            ),
+            (
+                "work",
+                "like = \"codex\"\nconfig_dir = \"~/.codex-work\"\nsandbox = true",
+                "sandbox works only on claude",
+            ),
+            (
+                "claude",
+                "command = [\"claude\", \"-p\"]\nsandbox = true",
+                "sandbox cannot be used with command",
+            ),
+        ] {
+            let cfg = account(name, body);
+            let err = cfg.check_agents().unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("[agents.{name}] {expected}")),
+                "{err}"
+            );
+            // `status` lists the agents of a refused config too: their commands are left alone.
+            assert!(
+                with_disabled(&cfg)
+                    .iter()
+                    .all(|a| !a.command.iter().any(|part| part == SANDBOX_JSON)),
+                "{name}: {body}"
+            );
+        }
+        let off = account("codex", "enabled = false\nsandbox = true");
+        assert!(off.check_agents().is_ok());
+    }
+
+    #[test]
+    fn a_like_or_config_dir_problem_is_named_without_the_sandbox_one() {
+        for (body, expected) in [
+            (
+                "like = \"Claude\"\nconfig_dir = \"~/.claude-work\"",
+                "like = \"Claude\" is not a built-in agent",
+            ),
+            ("config_dir = \"~/.claude-work\"", "config_dir needs `like"),
+            (
+                "like = \"claude\"\nconfig_dir = \"~/.claude-work\"\ncommand = [\"mine\"]",
+                "command cannot be used with like",
+            ),
+            (
+                "like = \"codex\"\nconfig_dir = \"~/.shared\"\n[agents.b]\nlike = \"codex\"\nconfig_dir = \"~/.shared\"",
+                "config_dir ",
+            ),
+        ] {
+            let cfg = account("work", &format!("sandbox = true\n{body}"));
+            let problems = account_problems(&cfg, |_| None);
+            assert_eq!(problems.len(), 1, "{problems:#?}");
+            assert!(problems[0].1.starts_with(expected), "{problems:#?}");
+        }
     }
 
     #[test]
