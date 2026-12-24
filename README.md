@@ -398,7 +398,7 @@ itself, citing the notes and sessions the idea came from. An answer nothing back
 ## Sponsors
 
 <p align="center">
-  Made in Türkiye 🇹🇷 by <a href="https://github.com/erkamyaman">erKam Yaman</a>, the creator of <a href="https://github.com/erkamyaman/rust-anything">Rust Anything</a><br>
+  Made in Türkiye 🇹🇷 by <a href="https://github.com/erkamyaman">erKam Yaman</a>, the creator of <a href="https://github.com/erkamyaman/rust-anything">Rust Anything</a> and <a href="https://github.com/erkamyaman/blood-native">Blood Native</a><br>
   sleepytoken is free and open source. If it helps your work, sponsoring keeps it going.
 </p>
 
