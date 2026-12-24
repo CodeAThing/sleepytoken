@@ -153,6 +153,9 @@ fn a_run_prompt_also_pinned_runs_once() {
     let tasks = tasks.as_array().unwrap();
     assert_eq!(tasks.len(), 1, "{stdout}");
     assert_eq!(tasks[0]["status"], "done", "{stdout}");
+    let report = std::fs::read_to_string(night.join("REPORT.md")).unwrap();
+    assert!(!report.contains("morning reserve"), "{report}");
+    assert!(report.contains("had budget left"), "{report}");
     assert_eq!(
         std::fs::read_to_string(root.join("state/queue.md")).unwrap(),
         ""
@@ -664,6 +667,8 @@ reserve_percent = 20
         .path();
     let events = std::fs::read_to_string(night.join("events.jsonl")).unwrap();
     assert!(events.contains("reserve 20%"), "{events}");
+    let report = std::fs::read_to_string(night.join("REPORT.md")).unwrap();
+    assert!(report.contains("kept its morning reserve"), "{report}");
 }
 
 #[cfg(unix)]

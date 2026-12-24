@@ -49,6 +49,7 @@ pub struct AgentState {
     pub limits: u32,
     pub failures_in_row: u32,
     pub retired: bool,
+    pub morning_reserved: bool,
     /// Retired by the weekly reserve, so the report names that one.
     pub weekly_reserved: bool,
     pub worked: chrono::Duration,
@@ -435,6 +436,7 @@ pub fn run(cfg: &Config, opts: Options) -> Result<()> {
             limits: 0,
             failures_in_row: 0,
             retired: hit.is_some(),
+            morning_reserved: hit.is_some_and(|(_, _, weekly)| !weekly),
             weekly_reserved: hit.is_some_and(|(_, _, weekly)| weekly),
             worked: chrono::Duration::zero(),
         };
@@ -1072,6 +1074,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                 let mut s = lock();
                 s.agents[i].retired = true;
                 s.agents[i].weekly_reserved = hit.2;
+                s.agents[i].morning_reserved = !hit.2;
                 drop(s);
                 log.emit("idle", me, "", &reserve_idle(hit));
                 break;
@@ -1576,6 +1579,7 @@ fn worker(i: usize, shared: &Mutex<Shared>, log: &Log, opts: &Options, night: &P
                 st.failures_in_row = 0;
                 st.retired = true;
                 st.weekly_reserved = weekly_stop.is_some();
+                st.morning_reserved = weekly_stop.is_none();
                 let reached = match weekly_stop {
                     Some(r) => format!("{}% weekly reserve", util::set_percent(r)),
                     None => format!(

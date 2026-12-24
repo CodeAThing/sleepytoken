@@ -170,18 +170,14 @@ pub(crate) fn guesses(grill: &str) -> Vec<(Option<String>, String)> {
 }
 
 fn agent_end_state(a: &AgentState, end: DateTime<Local>) -> String {
-    if a.retired {
-        if a.failures_in_row >= 3 {
-            "stopped after failures".to_string()
-        } else if a.weekly_reserved {
-            "kept its weekly reserve".to_string()
-        } else if let Some(note) = &a.stop_note {
-            note.clone()
-        } else {
-            "kept its morning reserve".to_string()
-        }
+    if a.retired && a.failures_in_row >= 3 {
+        "stopped after failures".to_string()
+    } else if a.retired && a.weekly_reserved {
+        "kept its weekly reserve".to_string()
     } else if let Some(note) = &a.stop_note {
         note.clone()
+    } else if a.retired && a.morning_reserved {
+        "kept its morning reserve".to_string()
     } else if let Some(u) = a.blocked_until.filter(|u| *u > end) {
         // A weekly window can reset days after the night: then the day is named too, so
         // `until Wed 09:00` does not read as this morning.
@@ -456,6 +452,7 @@ mod tests {
             limits,
             failures_in_row: 0,
             retired: false,
+            morning_reserved: false,
             weekly_reserved: false,
             worked: chrono::Duration::zero(),
         }
@@ -480,6 +477,28 @@ mod tests {
             soon.blocked_until = Some(same_day);
             assert_eq!(agent_end_state(&soon, end), "at its limit until 23:59");
         }
+    }
+
+    #[test]
+    fn retired_at_limit_reports_reset() {
+        let now = Local::now();
+        let mut agent = agent_state("limited", 1, 1);
+        agent.retired = true;
+        agent.blocked_until = Some(now + chrono::Duration::days(3));
+        assert_eq!(
+            agent_end_state(&agent, now),
+            format!(
+                "at its limit until {}",
+                agent.blocked_until.unwrap().format("%a %H:%M")
+            )
+        );
+    }
+
+    #[test]
+    fn retired_without_work_reports_budget() {
+        let mut agent = agent_state("idle", 1, 0);
+        agent.retired = true;
+        assert_eq!(agent_end_state(&agent, Local::now()), "had budget left");
     }
 
     #[test]
@@ -625,6 +644,7 @@ mod tests {
                 state.failures_in_row = *failures;
                 state.retired = true;
                 state.weekly_reserved = *name == "reserved-by-week";
+                state.morning_reserved = name.starts_with("reserved") && !state.weekly_reserved;
                 state
             })
             .collect();
