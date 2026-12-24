@@ -32,6 +32,8 @@ pub struct Task {
     pub agents: Vec<String>,
     pub last_agent: Option<String>,
     pub runs: u32,
+    #[serde(default)]
+    pub stop_runs: u32,
     pub failures: u32,
     pub note: String,
     #[serde(default)]
@@ -202,6 +204,7 @@ pub fn from_pick(pick: &Pick, candidates: &[Candidate], night: &Path, taken: &[T
         agents: Vec::new(),
         last_agent: None,
         runs: 0,
+        stop_runs: 0,
         failures: 0,
         note: used
             .iter()
@@ -259,6 +262,7 @@ pub fn pinned(text: &str, why: &str, night: &Path, taken: &[Task]) -> Task {
                 agents: Vec::new(),
                 last_agent: None,
                 runs: 0,
+                stop_runs: 0,
                 failures: 0,
                 note: String::new(),
                 limited_by: Vec::new(),
@@ -293,6 +297,7 @@ pub fn pinned(text: &str, why: &str, night: &Path, taken: &[Task]) -> Task {
         agents: Vec::new(),
         last_agent: None,
         runs: 0,
+        stop_runs: 0,
         failures: 0,
         note: String::new(),
         limited_by: Vec::new(),
@@ -1375,5 +1380,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".git"), "gitdir: /nonexistent/path\n").unwrap();
         assert_eq!(git_dir(tmp.path()), None);
+    }
+
+    #[test]
+    fn old_task_json_defaults_stop_runs_to_zero() {
+        let task: Task = serde_json::from_str(
+            r#"{"slug":"t","title":"T","kind":"build","why":"","brief":"","from":[],"dir":"/tmp/t","status":"pending","agents":[],"runs":5,"failures":0,"note":""}"#,
+        )
+        .unwrap();
+        assert_eq!(task.stop_runs, 0);
     }
 }

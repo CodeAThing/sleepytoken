@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -52,15 +53,44 @@ pub enum Check {
     Stop {
         recheck_at: Option<DateTime<Local>>,
     },
-    /// The command failed, timed out, or printed something other than the JSON reply: stop the
-    /// agent safely and say why.
+    /// The command failed, or printed something other than the JSON reply: stop the agent
+    /// safely and say why.
     Failed(String),
+    /// The command did not finish within the timeout it was given.
+    TimedOut(String),
+}
+
+enum RunError {
+    Failed(String),
+    TimedOut(String),
+    Cancelled,
+}
+
+impl RunError {
+    #[cfg(test)]
+    fn message(self) -> String {
+        match self {
+            RunError::Failed(msg) | RunError::TimedOut(msg) => msg,
+            RunError::Cancelled => "cancelled".into(),
+        }
+    }
 }
 
 pub fn check_with_timeout(stop: &Stop, timeout: Duration) -> Check {
-    let out = match run_with_timeout(&stop.command, timeout) {
+    check_result(run_bounded(&stop.command, timeout, None))
+}
+
+/// Like [`check_with_timeout`], but stops the command when `cancel` is set.
+pub fn check_with_cancel(stop: &Stop, timeout: Duration, cancel: &AtomicBool) -> Check {
+    check_result(run_bounded(&stop.command, timeout, Some(cancel)))
+}
+
+fn check_result(result: Result<String, RunError>) -> Check {
+    let out = match result {
         Ok(out) => out,
-        Err(err) => return Check::Failed(err),
+        Err(RunError::TimedOut(err)) => return Check::TimedOut(err),
+        Err(RunError::Failed(err)) => return Check::Failed(err),
+        Err(RunError::Cancelled) => return Check::Continue { recheck_at: None },
     };
     match parse_reply(&out) {
         Ok((false, recheck_at)) => Check::Continue { recheck_at },
@@ -99,16 +129,14 @@ type ChildTree = Option<crate::runner::job::Job>;
 type ChildTree = ();
 
 #[cfg(windows)]
-fn cleanup(child: &mut Child, job: &ChildTree) {
+fn kill_tree(_child: &mut Child, job: &ChildTree) {
     if let Some(job) = job {
         job.terminate();
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(not(windows))]
-fn cleanup(child: &mut Child, _job: &ChildTree) {
+fn kill_tree(child: &mut Child, _job: &ChildTree) {
     #[cfg(unix)]
     {
         let group = child.id() as libc::pid_t;
@@ -117,11 +145,15 @@ fn cleanup(child: &mut Child, _job: &ChildTree) {
             libc::kill(-group, libc::SIGKILL);
         }
     }
+}
+
+fn cleanup(child: &mut Child, job: &ChildTree) {
+    kill_tree(child, job);
     let _ = child.kill();
     let _ = child.wait();
 }
 
-fn drain(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+fn drain_head(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
     let mut buf = [0u8; 8192];
     let mut overflow = false;
@@ -143,6 +175,27 @@ fn drain(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     (bytes, overflow)
 }
 
+/// Keep the last `limit` bytes of stderr, so the final diagnostic line survives a verbose helper.
+fn drain_tail(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let mut tail = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                tail.extend_from_slice(&buf[..n]);
+                if tail.len() > limit {
+                    let excess = tail.len() - limit;
+                    tail.drain(..excess);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    tail
+}
+
 fn timeout_error(timeout: Duration) -> String {
     let waited = if timeout.as_secs() > 0 {
         format!("{}s", timeout.as_secs())
@@ -152,10 +205,23 @@ fn timeout_error(timeout: Duration) -> String {
     format!("timed out after {waited}")
 }
 
+#[cfg(test)]
 fn run_with_timeout(argv: &[String], timeout: Duration) -> Result<String, String> {
+    run_bounded(argv, timeout, None).map_err(RunError::message)
+}
+
+fn run_bounded(
+    argv: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, RunError> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
     let Some((program, args)) = argv.split_first() else {
-        return Err("the command is empty".into());
+        return Err(RunError::Failed("the command is empty".into()));
     };
+    if cancelled() {
+        return Err(RunError::Cancelled);
+    }
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -171,9 +237,10 @@ fn run_with_timeout(argv: &[String], timeout: Duration) -> Result<String, String
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(crate::runner::job::CREATE_SUSPENDED);
     }
+    let started = Instant::now();
     let mut child = cmd
         .spawn()
-        .map_err(|err| format!("could not start {program}: {err}"))?;
+        .map_err(|err| RunError::Failed(format!("could not start {program}: {err}")))?;
     #[cfg(windows)]
     let job = crate::runner::job::Job::holding(&child);
     #[cfg(not(windows))]
@@ -181,12 +248,14 @@ fn run_with_timeout(argv: &[String], timeout: Duration) -> Result<String, String
     #[cfg(windows)]
     if !crate::runner::job::resume(&child) {
         cleanup(&mut child, &job);
-        return Err(format!("could not start {program}: it would not resume"));
+        return Err(RunError::Failed(format!(
+            "could not start {program}: it would not resume"
+        )));
     }
     let (tx_out, rx_out) = mpsc::channel();
     if let Some(out) = child.stdout.take() {
         std::thread::spawn(move || {
-            let _ = tx_out.send(drain(out, MAX_STDOUT));
+            let _ = tx_out.send(drain_head(out, MAX_STDOUT));
         });
     } else {
         let _ = tx_out.send((Vec::new(), false));
@@ -194,23 +263,30 @@ fn run_with_timeout(argv: &[String], timeout: Duration) -> Result<String, String
     let (tx_err, rx_err) = mpsc::channel();
     if let Some(err) = child.stderr.take() {
         std::thread::spawn(move || {
-            let _ = tx_err.send(drain(err, MAX_STDERR));
+            let _ = tx_err.send(drain_tail(err, MAX_STDERR));
         });
     } else {
-        let _ = tx_err.send((Vec::new(), false));
+        let _ = tx_err.send(Vec::new());
     }
-    let started = Instant::now();
     let mut status = None;
     let mut stdout_bytes = None;
     let mut stderr_bytes = None;
     loop {
+        if cancelled() {
+            kill_tree(&mut child, &job);
+            let _ = child.kill();
+            let _ = std::thread::spawn(move || child.wait());
+            return Err(RunError::Cancelled);
+        }
         if status.is_none() {
             match child.try_wait() {
                 Ok(Some(done)) => status = Some(done),
                 Ok(None) => {}
                 Err(err) => {
                     cleanup(&mut child, &job);
-                    return Err(format!("waiting for {program} failed: {err}"));
+                    return Err(RunError::Failed(format!(
+                        "waiting for {program} failed: {err}"
+                    )));
                 }
             }
         }
@@ -228,19 +304,31 @@ fn run_with_timeout(argv: &[String], timeout: Duration) -> Result<String, String
             break;
         }
         if started.elapsed() >= timeout {
-            cleanup(&mut child, &job);
-            return Err(timeout_error(timeout));
+            kill_tree(&mut child, &job);
+            let _ = child.kill();
+            let _ = std::thread::spawn(move || child.wait());
+            return Err(RunError::TimedOut(timeout_error(timeout)));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let left = timeout.saturating_sub(started.elapsed());
+        let pause = if left < Duration::from_millis(10) {
+            left
+        } else {
+            Duration::from_millis(10)
+        };
+        std::thread::sleep(pause);
     }
     cleanup(&mut child, &job);
     let Some(status) = status else {
-        return Err("the command exited without a status".into());
+        return Err(RunError::Failed(
+            "the command exited without a status".into(),
+        ));
     };
     let (stdout_bytes, stdout_overflow) = stdout_bytes.unwrap_or_default();
-    let (stderr_bytes, _) = stderr_bytes.unwrap_or_default();
+    let stderr_bytes = stderr_bytes.unwrap_or_default();
     if stdout_overflow {
-        return Err(format!("reply exceeded {MAX_STDOUT} bytes"));
+        return Err(RunError::Failed(format!(
+            "reply exceeded {MAX_STDOUT} bytes"
+        )));
     }
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
@@ -250,10 +338,13 @@ fn run_with_timeout(argv: &[String], timeout: Duration) -> Result<String, String
             None => "exited after a signal".into(),
         };
         let detail = last_line(&stderr).or_else(|| last_line(&stdout));
-        return Err(match detail {
+        return Err(RunError::Failed(match detail {
             Some(line) => format!("{how}: {}", util::cut(line, 160)),
             None => how,
-        });
+        }));
+    }
+    if std::str::from_utf8(&stdout_bytes).is_err() {
+        return Err(RunError::Failed("the reply is not valid UTF-8".into()));
     }
     // Keep stdout as printed by the command: `parse_reply` trims it.
     Ok(stdout)
@@ -353,8 +444,35 @@ mod tests {
         };
         assert_eq!(
             check_with_timeout(&slow, Duration::from_millis(150)),
-            Check::Failed("timed out after 150ms".into())
+            Check::TimedOut("timed out after 150ms".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_utf8_in_an_unused_field_is_rejected() {
+        let script = "printf '{\"stop\": false, \"note\": \"\\377\"}\\n'".to_string();
+        let stop = Stop {
+            name: "go".into(),
+            command: vec!["sh".into(), "-c".into(), script],
+        };
+        assert_eq!(
+            check_with_timeout(&stop, Duration::from_secs(5)),
+            Check::Failed("the reply is not valid UTF-8".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verbose_stderr_keeps_the_final_failure_line() {
+        let argv = [
+            "sh".to_string(),
+            "-c".to_string(),
+            "yes progress | head -c 30000 >&2; echo >&2; echo final failure >&2; exit 3"
+                .to_string(),
+        ];
+        let err = run_with_timeout(&argv, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err, "exit 3: final failure");
     }
 
     #[cfg(unix)]
