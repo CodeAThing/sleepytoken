@@ -200,7 +200,7 @@ fn is_daily_template_file(path: &Path, template: &Path) -> bool {
 /// Whether two canonical paths name the same file even when their spelling differs in case,
 /// as canonicalisation may keep the requested case on a case-insensitive disk.
 #[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
@@ -209,7 +209,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     // Distinct files differing only in case cannot sit side by side on the usual
     // case-insensitive disks here, so a case-insensitive match is the same file.
     a.to_str()
@@ -219,8 +219,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 pub fn markdown(cfg: &Config, repos: &[PathBuf]) -> (Vec<Item>, usize) {
     let max_age = (cfg.days() * 8).max(60);
+    let exclusions = super::excluded_paths(cfg);
     let mut files: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for dir in note_dirs(cfg) {
+        if super::excluded(&dir, &exclusions) {
+            continue;
+        }
         let mut skipped_templates: Vec<PathBuf> = obsidian_templates_dirs(&dir);
         let mut skipped_template_files: Vec<PathBuf> =
             obsidian_daily_template_file(&dir).into_iter().collect();
@@ -239,6 +243,9 @@ pub fn markdown(cfg: &Config, repos: &[PathBuf]) -> (Vec<Item>, usize) {
             .sort_by_file_name()
             .into_iter()
             .filter_entry(|e| {
+                if super::excluded(e.path(), &exclusions) {
+                    return false;
+                }
                 let name = e.file_name().to_string_lossy();
                 if super::org::is_archive_dir(e) {
                     return false;
@@ -337,11 +344,14 @@ pub fn markdown(cfg: &Config, repos: &[PathBuf]) -> (Vec<Item>, usize) {
         }
     }
     for file in note_files(cfg) {
-        if util::modified_within(&file, max_age) {
+        if !super::excluded(&file, &exclusions) && util::modified_within(&file, max_age) {
             files.push((file, None));
         }
     }
     for repo in repos {
+        if super::excluded(repo, &exclusions) {
+            continue;
+        }
         // List the folder and compare names without regard to case, so `todo.md` is read on any
         // disk, under the name it has there (#208).
         let Ok(entries) = std::fs::read_dir(repo) else {
@@ -353,7 +363,11 @@ pub fn markdown(cfg: &Config, repos: &[PathBuf]) -> (Vec<Item>, usize) {
                 .to_str()
                 .is_some_and(|n| REPO_NOTE_FILES.iter().any(|f| f.eq_ignore_ascii_case(n)));
             let p = entry.path();
-            if is_note && p.is_file() && util::modified_within(&p, max_age) {
+            if is_note
+                && !super::excluded(&p, &exclusions)
+                && p.is_file()
+                && util::modified_within(&p, max_age)
+            {
                 files.push((p, Some(repo.clone())));
             }
         }
@@ -608,6 +622,61 @@ fn parse_apple_reminders(raw: &str, now: DateTime<Local>) -> Option<(Vec<Item>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_exclusion_skips_private_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("Private")).unwrap();
+        std::fs::create_dir(root.join("Privateer")).unwrap();
+        for file in ["Private/secret.md", "Privateer/kept.md"] {
+            std::fs::write(root.join(file), "- [ ] Write a useful note for tomorrow\n").unwrap();
+        }
+        let mut cfg = Config::default();
+        cfg.sources.markdown.push(root.display().to_string());
+        cfg.sources
+            .exclude
+            .push(root.join("Private").display().to_string());
+        assert_eq!(markdown(&cfg, &[]).1, 1);
+        cfg.sources.exclude.clear();
+        assert_eq!(markdown(&cfg, &[]).1, 2);
+        cfg.sources
+            .exclude
+            .push(root.join("Private/secret.md").display().to_string());
+        cfg.sources
+            .markdown
+            .push(root.join("Private/secret.md").display().to_string());
+        assert_eq!(markdown(&cfg, &[]).1, 1);
+        cfg.sources.exclude = vec![root.join("Private").display().to_string()];
+        cfg.sources.markdown = vec![root.join("Private").display().to_string()];
+        assert_eq!(markdown(&cfg, &[]).1, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusions_follow_links_and_apply_to_repo_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let private = root.join("private");
+        let notes = root.join("notes");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(
+            private.join("TODO.md"),
+            "- [ ] Write a useful note for tomorrow\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&private, notes.join("alias")).unwrap();
+        std::os::unix::fs::symlink(&private, root.join("excluded-link")).unwrap();
+        let mut cfg = Config::default();
+        cfg.sources.markdown.push(notes.display().to_string());
+        cfg.sources
+            .exclude
+            .push(root.join("excluded-link").display().to_string());
+        assert_eq!(markdown(&cfg, std::slice::from_ref(&private)).1, 0);
+        cfg.sources.markdown = vec![notes.join("alias").display().to_string()];
+        assert_eq!(markdown(&cfg, &[]).1, 0);
+    }
 
     fn link_dir(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]

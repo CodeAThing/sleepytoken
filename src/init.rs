@@ -499,6 +499,9 @@ fn format_show_with(
     if !cfg.sources.org.is_empty() {
         source_parts.push(format!("org: {}", found(&cfg.sources.org)));
     }
+    if !cfg.sources.exclude.is_empty() {
+        source_parts.push(format!("exclude: {}", found(&cfg.sources.exclude)));
+    }
     if !cfg.sources.repos.is_empty() {
         source_parts.push(format!("repos: {}", found(&cfg.sources.repos)));
     }
@@ -1002,6 +1005,26 @@ skip = ["markdown", "my-agent", "claude"]
             "{out}"
         );
         assert_eq!(out.matches("(not found)").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn format_show_marks_missing_exclusions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing");
+        let mut cfg = Config::default();
+        cfg.sources.exclude = vec![
+            tmp.path().display().to_string(),
+            missing.display().to_string(),
+        ];
+        let out = ui::strip_ansi(&show(&cfg, None).unwrap());
+        assert!(
+            out.contains(&format!(
+                "exclude: {}, {} (not found)",
+                tmp.path().display(),
+                missing.display()
+            )),
+            "{out}"
+        );
     }
 
     #[test]

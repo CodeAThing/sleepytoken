@@ -17,6 +17,31 @@ pub mod repos;
 pub mod sessions;
 pub mod trackers;
 
+fn excluded_paths(cfg: &Config) -> Vec<PathBuf> {
+    cfg.sources
+        .exclude
+        .iter()
+        .map(|p| crate::util::expand(p))
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect()
+}
+
+fn excluded(path: &Path, exclusions: &[PathBuf]) -> bool {
+    if exclusions.is_empty() {
+        return false;
+    }
+    // A vanished or lossily decoded path must not let its text through.
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return true;
+    };
+    exclusions.iter().any(|p| {
+        path.starts_with(p)
+            || real.starts_with(p)
+            || real.ancestors().any(|a| notes::same_file(a, p))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Item {
     pub source: String,
@@ -88,13 +113,14 @@ pub fn collect(cfg: &Config, agents: &[Agent]) -> (Vec<Item>, Vec<SourceReport>)
         add("Apple Reminders", found, count(n, "reminder", "reminders"));
     }
     if cfg.source_on("repos") && !repo_list.is_empty() {
-        let found = repos::todos(&repo_list, cfg.days());
+        let exclusions = excluded_paths(cfg);
+        let found = repos::todos(&repo_list, cfg.days(), &exclusions);
         add(
             "TODO comments",
             found,
             count(repo_list.len(), "repo", "repos"),
         );
-        let (found, n) = repos::aider(&repo_list, cfg.days());
+        let (found, n) = repos::aider(&repo_list, cfg.days(), &exclusions);
         if n > 0 {
             add("aider history", found, count(n, "repo", "repos"));
         }
@@ -1321,6 +1347,23 @@ fn ideas_in_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusions_keep_missing_paths_and_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing");
+        let mut cfg = Config::default();
+        cfg.sources.exclude = vec!["".into(), missing.display().to_string()];
+        let paths = excluded_paths(&cfg);
+        assert_eq!(paths.as_slice(), std::slice::from_ref(&missing));
+        assert!(excluded(&missing.join("note.md"), &paths));
+        assert!(!excluded(&missing.join("note.md"), &[]));
+        assert!(!excluded(tmp.path(), &paths));
+        cfg.sources.exclude = vec!["".into()];
+        assert!(Path::new("anything").starts_with(Path::new("")));
+        assert!(excluded_paths(&cfg).is_empty());
+        assert!(!excluded(tmp.path(), &excluded_paths(&cfg)));
+    }
 
     #[test]
     fn picks_unchecked_boxes_and_marker_lines() {

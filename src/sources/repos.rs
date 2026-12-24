@@ -117,9 +117,12 @@ fn mine(repo: &Path, days: u32) -> bool {
     .is_some_and(|o| o.ok && !o.stdout.trim().is_empty())
 }
 
-pub fn todos(repos: &[PathBuf], days: u32) -> Vec<Item> {
+pub fn todos(repos: &[PathBuf], days: u32, exclusions: &[PathBuf]) -> Vec<Item> {
     let mut items = Vec::new();
-    for repo in repos.iter().filter(|r| active(r, days) && mine(r, days)) {
+    for repo in repos
+        .iter()
+        .filter(|r| !super::excluded(r, exclusions) && active(r, days) && mine(r, days))
+    {
         let Some(out) = util::run_capture(
             Command::new("git").arg("-C").arg(repo).args([
                 "grep",
@@ -162,6 +165,9 @@ pub fn todos(repos: &[PathBuf], days: u32) -> Vec<Item> {
                 || file.ends_with(".min.js")
                 || file.ends_with(".min.css")
                 || file.ends_with(".map")
+                // Lossy decoding can name a different existing file.
+                || (!exclusions.is_empty() && file.contains('\u{fffd}'))
+                || super::excluded(&repo.join(file), exclusions)
             {
                 continue;
             }
@@ -203,12 +209,16 @@ fn todo_text(line: &str) -> &str {
     text[..end].trim_end_matches(|c: char| c == '*' || c.is_whitespace())
 }
 
-pub fn aider(repos: &[PathBuf], days: u32) -> (Vec<Item>, usize) {
+pub fn aider(repos: &[PathBuf], days: u32, exclusions: &[PathBuf]) -> (Vec<Item>, usize) {
     let mut items = Vec::new();
     let mut found = 0;
     for repo in repos {
         let path = repo.join(".aider.chat.history.md");
-        if !path.is_file() || !util::modified_within(&path, days) {
+        if super::excluded(repo, exclusions)
+            || super::excluded(&path, exclusions)
+            || !path.is_file()
+            || !util::modified_within(&path, days)
+        {
             continue;
         }
         found += 1;
@@ -430,7 +440,7 @@ mod tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init"]);
 
-        let found = todos(std::slice::from_ref(&repo), 7);
+        let found = todos(std::slice::from_ref(&repo), 7, &[]);
         assert!(
             found.iter().any(|i| i.location.ends_with("src/über.rs:1")),
             "expected unquoted non-ASCII path in {found:?}"
@@ -439,6 +449,100 @@ mod tests {
             found.iter().any(|i| i.location.ends_with("main.rs:1")),
             "expected main.rs TODO past 15 short TODOs in {found:?}"
         );
+    }
+
+    #[test]
+    fn todos_skip_excluded_paths_without_spending_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir(repo.join("Private")).unwrap();
+        std::fs::create_dir(repo.join("Public")).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(
+            repo.join("Private/a.md"),
+            "TODO: keep this private note out\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("Public/b.md"),
+            "TODO: publish this public note soon\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let repos = &[repo.to_path_buf()];
+        assert_eq!(todos(repos, 7, &[]).len(), 2);
+        let exclusions = vec![std::fs::canonicalize(repo.join("Private")).unwrap()];
+        let found = todos(repos, 7, &exclusions);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].location.ends_with("Public/b.md:1"));
+        for n in 0..15 {
+            std::fs::write(
+                repo.join(format!("Private/{n:02}.md")),
+                "TODO: keep this private note out\n",
+            )
+            .unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-m", "more private notes"]);
+        let found = todos(repos, 7, &exclusions);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].location.ends_with("Public/b.md:1"));
+        assert!(todos(repos, 7, &[std::fs::canonicalize(repo).unwrap()]).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn todos_skip_non_utf8_file_in_excluded_folder() {
+        use std::os::unix::ffi::OsStringExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir(repo.join("Private")).unwrap();
+        let name = std::ffi::OsString::from_vec(b"private-\xff.md".to_vec());
+        std::fs::write(
+            repo.join("Private").join(&name),
+            "TODO: keep this private note out\n",
+        )
+        .unwrap();
+        std::fs::hard_link(repo.join("Private").join(&name), repo.join(&name)).unwrap();
+        std::fs::write(repo.join("private-\u{fffd}.md"), "A different file\n").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let repos = &[repo.to_path_buf()];
+        assert_eq!(todos(repos, 7, &[]).len(), 2);
+        let exclusions = [std::fs::canonicalize(repo.join("Private")).unwrap()];
+        assert!(todos(repos, 7, &exclusions).is_empty());
     }
 
     #[test]
@@ -477,7 +581,7 @@ mod tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init"]);
 
-        let found = todos(std::slice::from_ref(&repo), 7);
+        let found = todos(std::slice::from_ref(&repo), 7, &[]);
         assert_eq!(
             found.len(),
             1,
@@ -554,7 +658,7 @@ mod tests {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-m", "init"]);
 
-        let found = todos(std::slice::from_ref(&repo), 7);
+        let found = todos(std::slice::from_ref(&repo), 7, &[]);
         assert_eq!(
             found.len(),
             1,
@@ -640,13 +744,28 @@ mod tests {
         assert_eq!(items[1].text, "maybe we should also export CSV files later");
     }
 
+    #[test]
+    fn aider_skips_excluded_history_and_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().to_path_buf();
+        let history = repo.join(".aider.chat.history.md");
+        std::fs::write(&history, "#### TODO: build a helpful weekly digest\n").unwrap();
+        let repos = std::slice::from_ref(&repo);
+        let (items, count) = aider(repos, 30, &[]);
+        assert_eq!((items.len(), count), (1, 1));
+        let (items, count) = aider(repos, 30, &[std::fs::canonicalize(&history).unwrap()]);
+        assert_eq!((items.len(), count), (0, 0));
+        let (items, count) = aider(repos, 30, &[std::fs::canonicalize(&repo).unwrap()]);
+        assert_eq!((items.len(), count), (0, 0));
+    }
+
     fn aider_items(history: &str) -> (Vec<Item>, DateTime<Local>) {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("app");
         std::fs::create_dir_all(&repo).unwrap();
         let path = repo.join(".aider.chat.history.md");
         std::fs::write(&path, history).unwrap();
-        let (items, found) = aider(&[repo], 30);
+        let (items, found) = aider(&[repo], 30, &[]);
         assert_eq!(found, 1);
         (items, util::mtime(&path).unwrap())
     }
