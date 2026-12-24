@@ -66,8 +66,8 @@ enum RunError {
     Cancelled,
 }
 
+#[cfg(all(test, unix))]
 impl RunError {
-    #[cfg(test)]
     fn message(self) -> String {
         match self {
             RunError::Failed(msg) | RunError::TimedOut(msg) => msg,
@@ -205,7 +205,7 @@ fn timeout_error(timeout: Duration) -> String {
     format!("timed out after {waited}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_with_timeout(argv: &[String], timeout: Duration) -> Result<String, String> {
     run_bounded(argv, timeout, None).map_err(RunError::message)
 }

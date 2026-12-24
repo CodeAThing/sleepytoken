@@ -376,10 +376,9 @@ fn without_images(text: &str) -> String {
     let no_html = IMG_TAG
         .get_or_init(|| regex::Regex::new(r"(?is)<img\b[^>]*>").ok())
         .as_ref()
-        .map_or_else(
-            || std::borrow::Cow::Borrowed(text),
-            |re| re.replace_all(text, " "),
-        );
+        .map_or(std::borrow::Cow::Borrowed(text), |re| {
+            re.replace_all(text, " ")
+        });
     let no_md = MD_IMG
         .get_or_init(|| regex::Regex::new(r"!\[[^\]]*\]\([^)]*\)").ok())
         .as_ref()
