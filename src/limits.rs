@@ -132,7 +132,7 @@ pub fn parse_reset(text: &str, now: DateTime<Local>) -> Option<DateTime<Local>> 
 
     let within = re(
         &IN,
-        r"(?i)(?:try again in|resets? in|refresh(?:es)? in|available in|retry in|retry after|try again after|wait|pausing [^.\n]{0,40}?\bfor)\s+((?:\d+(?:\.\d+)?\s*[a-z]+(?:[\s,]+(?:and\s+)?)?)+)",
+        r"(?i)(?:try again in|resets? in|refresh(?:es)? in|available in|retry in|retry after|try again after|wait|pausing [^.\n]{0,40}?\bfor)\s+~?((?:\d+(?:\.\d+)?\s*[a-z]+(?:[\s,]+(?:and\s+)?)?)+)",
     )?;
     for c in within.captures_iter(remaining) {
         // `[a-z]+` stops at a digit, so Go-style spans like `1h30m`, `6m0s`
@@ -613,6 +613,11 @@ mod tests {
             ),
             ("Please try again in 1m12.5s.", 73),
             ("Please try again in 250ms.", 1),
+            // pi, signed in with ChatGPT
+            (
+                "You have hit your ChatGPT usage limit (plus plan). Try again in ~214 min.",
+                214 * 60,
+            ),
             ("usage limit reached, try again in 1h30m", 5400),
             ("resets in 4h12m", 15_120),
         ] {
